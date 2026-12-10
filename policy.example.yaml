@@ -13,6 +13,25 @@ sts:                             # optional; needed only for rules with backend:
 
 approvers:
   tim: {key_sha256: 2fd89efd7e2cd87f7f5df2038bf200b0f66e1dd460172a80283b38ada74c25fc}
+  # With approvals.sso below, name the approver's identity at the provider. One exact claim: email
+  # (the provider must also send email_verified: true) or sub. key_sha256 is then optional.
+  # tim:
+  #   key_sha256: 2fd89efd7e2cd87f7f5df2038bf200b0f66e1dd460172a80283b38ada74c25fc
+  #   sso: {email: tim@example.com}
+
+# Optional: send pending requests to a chat as signed, single-use approval links.
+# Secrets never go in this file. Each *_env value is the NAME of an environment variable.
+# approvals:
+#   public_url: https://broker.example.com    # where an approver's browser reaches this broker; no path
+#   require_sso: true                         # false = whoever holds the link can decide (audit says "link:<channel>")
+#   sso:                                      # OIDC code flow with PKCE; redirect URI is <public_url>/approve/sso/callback
+#     issuer: https://accounts.google.com
+#     client_id: 1234567890-abc.apps.googleusercontent.com
+#     client_secret_env: ACB_OIDC_CLIENT_SECRET   # omit for a public client
+#     session_seconds: 600                    # how long a sign-in lasts (60..3600)
+#   notify:
+#     - {type: telegram, bot_token_env: ACB_TELEGRAM_BOT_TOKEN, chat_id: "123456789"}
+#     - {type: slack, webhook_url_env: ACB_SLACK_WEBHOOK_URL}
 
 agents:
   support-bot:

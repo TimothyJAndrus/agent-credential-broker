@@ -110,3 +110,60 @@ def test_nonce_is_single_use_across_instances(cluster):
     s1, s2 = cluster[0][1], cluster[1][1]
     assert s1.use_nonce("sigv4:abc", 600)
     assert not s2.use_nonce("sigv4:abc", 600)
+
+
+def test_approval_link_decides_once_across_instances(tmp_path):
+    """Ten links, each clicked on all three instances at once: one decision per grant, the rest are 410."""
+    import httpx2
+    import psycopg
+
+    from tests.approval_fakes import ENV, LINKS, PUBLIC, FakeIdp, Outbound
+
+    with psycopg.connect(DSN, autocommit=True) as c:
+        c.execute("DROP TABLE IF EXISTS grants, nonces, audit")
+    p = tmp_path / "policy.yaml"
+    p.write_text(textwrap.dedent(POLICY) + "\n" + LINKS + "\n")
+    policy, key = load(p), JwtBackend.generate()
+    out = Outbound(FakeIdp(lambda: 0))
+    http = httpx2.Client(transport=httpx2.MockTransport(out.handler))
+    stores = [PostgresStore(DSN, max_size=8) for _ in range(3)]
+    try:
+        apps = [
+            create_app(
+                policy, s, PostgresAuditLog(s.pool), key, run_async=lambda fn: fn(), outbound_http=http, environ=ENV
+            )
+            for s in stores
+        ]
+        agent = TestClient(apps[0])
+        gids = []
+        for i in range(10):
+            r = agent.post(
+                "/v1/grants",
+                headers={"X-Agent-Key": KEYS["reporter"]},
+                json={"action": "write", "resource": f"s3://acme-data/outbox/{i}.json", "justification": "race"},
+            )
+            assert r.status_code == 202
+            gids.append(r.json()["grant"]["id"])
+        paths = [u.removeprefix(PUBLIC) for u in out.links()["telegram"]]
+        assert len(paths) == 10
+        barrier = threading.Barrier(30)
+
+        def click(args):
+            node, path = args
+            browser = TestClient(apps[node], base_url=PUBLIC)
+            barrier.wait()
+            verdict = "approve" if node % 2 else "deny"
+            return path, browser.post(path, data={"decision": verdict}).status_code
+
+        with ThreadPoolExecutor(30) as ex:
+            results = list(ex.map(click, [(n, path) for path in paths for n in range(3)]))
+        for path in paths:
+            assert sorted(code for p_, code in results if p_ == path) == [200, 410, 410], path
+        records = PostgresAuditLog(stores[0].pool).records()
+        decided = [r["grant"] for r in records if r["event"] in ("grant.approved", "grant.denied_by_human")]
+        assert sorted(decided) == sorted(gids)  # exactly one decision per grant
+        assert all(stores[1].get(g).decided_by == "link:telegram" for g in gids)
+        assert PostgresAuditLog(stores[2].pool).verify()[0]
+    finally:
+        for s in stores:
+            s.pool.close()
