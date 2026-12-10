@@ -9,7 +9,7 @@ from acb.audit import PostgresAuditLog
 pytestmark = pytest.mark.skipif(not DSN, reason="set ACB_TEST_DATABASE_URL to a throwaway PostgreSQL")
 
 
-def test_audit_head_export_and_verify_against_postgres(cluster, capsys):
+def test_audit_head_export_and_verify_against_postgres(cluster, capsys):  # noqa: F811
     """The PostgreSQL chain: two instances export one head once; SQL rewrites and truncations are caught."""
     import psycopg
     from test_audit_export import FakeS3
