@@ -393,3 +393,60 @@ def test_revocation_time_by_service(stack, demo_data):
     print(f"\nrevoked sessions refused after (seconds): {took}")
     assert set(took) == set(calls), f"still working after 480 s: {set(calls) - set(took)}"
     backend.sync_revocations([])
+
+
+def test_mcp_file_delivery_works_with_the_aws_cli(stack, tmp_path):
+    """MCP tool -> broker -> real STS -> private file -> the aws CLI, using the hint the tool returns."""
+    import hashlib
+    import shutil
+    import subprocess
+
+    import anyio
+    import httpx2
+    from mcp.client import Client
+
+    from acb.app import create_app
+    from acb.audit import AuditLog
+    from acb.backends.jwt_backend import JwtBackend
+    from acb.mcp_server import BrokerTools, Settings, build_server
+    from acb.policy import load
+    from acb.store import Store
+
+    if not shutil.which("aws"):
+        pytest.skip("aws CLI not installed")
+    out, backend, _ = stack
+    bucket = out["DemoBucketName"]
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        f"version: 1\nsts: {{role_arn: {out['CeilingRoleArn']}, region: {REGION}}}\nagents:\n  reporter:\n"
+        f"    key_sha256: {hashlib.sha256(b'live-mcp-key').hexdigest()}\n    rules:\n"
+        f'      - {{action: read, resource: "s3://{bucket}/feeds/*", decision: allow, backend: sts}}\n'
+    )
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    app = create_app(load(policy), Store(":memory:"), audit, JwtBackend.generate(), backend, confirm_revocations=False)
+    http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://broker")
+    tools = BrokerTools(Settings("http://broker", cred_dir=tmp_path / "creds", agent_key="live-mcp-key"), http=http)
+
+    async def ask(resource):
+        async with Client(build_server(tools)) as c:
+            args = {"action": "read", "resource": resource, "justification": "read today's feed"}
+            return (await c.call_tool("acb_request_grant", args)).structured_content
+
+    r = anyio.run(ask, f"s3://{bucket}/feeds/a.json")
+    assert r["status"] == "issued" and r["delivery"] == "file" and "secret_access_key" not in json.dumps(r)
+    assert anyio.run(ask, f"s3://{bucket}/payroll/2026.csv")["status"] == "denied"
+
+    def cli(key):
+        cmd = r["use"].replace("aws ...", f"aws s3 cp s3://{bucket}/{key} - --region {REGION}")
+        env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "AWS_CONFIG_FILE": str(tmp_path / "none")}
+        return subprocess.run(cmd, shell=True, env=env, capture_output=True, text=True, timeout=60)  # noqa: S602
+
+    ok = cli("feeds/a.json")
+    assert ok.returncode == 0 and ok.stdout == '{"ok":true}', ok.stderr
+    no = cli("feeds/b.json")  # the grant was for a.json only
+    assert no.returncode != 0 and ("AccessDenied" in no.stderr or "403" in no.stderr)
+    assert [json.loads(x)["event"] for x in audit.path.read_text().splitlines()] == [
+        "grant.requested",
+        "grant.issued",
+        "grant.denied",
+    ]
