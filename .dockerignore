@@ -1,0 +1,6 @@
+# Allow-list: only what the image needs. Keys, policies, data and .git can never be copied in.
+*
+!requirements.txt
+!acb/
+**/__pycache__
+**/*.pyc
