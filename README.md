@@ -131,7 +131,7 @@ Set `ACB_DATABASE_URL=postgresql://...` and run as many instances as you like:
 Two things are deliberate:
 
 - **There is no approval tool.** The approver endpoints are not reachable from the MCP server at all, so a prompt-injected agent has nothing to call.
-- **Credentials stay out of the model's context.** Over stdio the server writes them to a private file (mode `600`, in `~/.acb/credentials`) and returns the path. The agent's shell tool reads the file; the secret never passes through the model, its transcript or its traces. Files are deleted on revoke and when they expire.
+- **Credentials stay out of the model's context.** Over stdio the server writes them to a private file (mode `600`, in `~/.acb/credentials`) and returns the path. The agent's shell tool reads the file; the secret never passes through the model, its transcript or its traces. The file is deleted on revoke, and expired files are cleared on the next request.
 
 ```json
 {"status": "issued", "grant_id": "g-7f3a…", "scope": "read:s3://acme-live/feeds/today.json",
