@@ -61,6 +61,9 @@ Part of the **trusted-agent stack**, four small open-source pieces for running A
 | Another agent reads or steals the grant | `404` |
 | Policy tightened between approval and pickup | `403`. Policy is re-checked at issue time. |
 | Edit, delete, or reorder an audit line | `acb verify-audit` reports the first broken line |
+| Through MCP: approve your own request | No such tool. Approver endpoints aren't reachable from the MCP server. |
+| Through MCP: a `grant_id` like `../approvals/g-1/approve` to steer the call to another endpoint | Refused before any request is sent |
+| Through MCP over HTTP: send no identity and hope to borrow the server's | Error. Only the caller's own identity headers are passed through. |
 
 ## The STS backend, proven against real AWS
 
@@ -83,6 +86,7 @@ The trust policy only accepts the broker principal, requires `SourceIdentity` (t
 | `bedrock_grant_invokes_one_model` | A model grant invokes that model and can't use an inference profile. A profile grant works through the profile and can't call a model directly. A grant for every model is cut to the ceiling's one. |
 | `canary_refuses_to_measure_without_its_probe_object` | With no object at `acb-probe/canary`, the canary raises instead of reporting a misleading time (see below) |
 | `revocation_time_by_service` | Revokes one grant per service and times how long each real session keeps working |
+| `mcp_file_delivery_works_with_the_aws_cli` | An MCP tool call gets real STS credentials into a private file, and the `aws` CLI reads `feeds/a.json` with the returned hint. `feeds/b.json` is `AccessDenied`. No secret appears in the tool result. |
 | `agent_authenticates_with_its_iam_role` | Real STS verifies a real signature from `acb-sts-agent-test`; replay, wrong-broker and tampered signatures are refused |
 
 Also checked by hand: `AssumeRole` without `SourceIdentity`, or with a foreign tag key, is `AccessDenied`.
@@ -113,6 +117,41 @@ Set `ACB_DATABASE_URL=postgresql://...` and run as many instances as you like:
 - **Revocation edits are serialized** with an advisory lock, so two instances can't overwrite each other's deny list.
 - **Replay protection is shared.** Signature and OIDC `jti` nonces live in the database.
 
+## Use it from an agent (MCP)
+
+`python -m acb.mcp_server` is an MCP server, so any agent framework that speaks MCP can ask for credentials as a tool. It holds no authority of its own: every tool calls the API above as the agent, so policy, approval, TTL clamps and the audit log apply unchanged.
+
+| Tool | What it does |
+|---|---|
+| `acb_request_grant` | Ask for one action on one resource. Answers `issued`, `pending_approval`, `denied` or `rejected`, with the reason. |
+| `acb_get_grant` | Check a grant's state. Never returns credentials. |
+| `acb_pickup_credentials` | Collect the credential after a person approves. Works once. |
+| `acb_revoke_grant` | Give the grant back when the task is done. |
+
+Two things are deliberate:
+
+- **There is no approval tool.** The approver endpoints are not reachable from the MCP server at all, so a prompt-injected agent has nothing to call.
+- **Credentials stay out of the model's context.** Over stdio the server writes them to a private file (mode `600`, in `~/.acb/credentials`) and returns the path. The agent's shell tool reads the file; the secret never passes through the model, its transcript or its traces. Files are deleted on revoke and when they expire.
+
+```json
+{"status": "issued", "grant_id": "g-7f3a…", "scope": "read:s3://acme-live/feeds/today.json",
+ "backend": "sts", "expires_in_seconds": 900, "delivery": "file",
+ "credentials_file": "/Users/you/.acb/credentials/g-7f3a….1796943600.ini", "profile": "g-7f3a…",
+ "use": "AWS_SHARED_CREDENTIALS_FILE=/Users/you/.acb/credentials/g-7f3a….1796943600.ini AWS_PROFILE=g-7f3a… aws ..."}
+```
+
+Register it with your agent (stdio):
+
+```json
+{"mcpServers": {"credential-broker": {
+  "command": "python", "args": ["-m", "acb.mcp_server"],
+  "env": {"ACB_URL": "https://broker.internal", "ACB_AWS_SERVER_ID": "acb-prod"}}}}
+```
+
+`ACB_AWS_SERVER_ID` makes the server sign in with the agent's own AWS role, fresh for every call. `ACB_AGENT_KEY` is the local-development alternative.
+
+`python -m acb.mcp_server --http` serves streamable HTTP for remote agents. There the agent's identity comes from each request's own headers and is passed through; the server's identity is never lent to a caller. A remote server can't write to the agent's disk, so it returns credentials inside the tool result, and it won't start until you accept that with `ACB_MCP_DELIVERY=inline`.
+
 ## Run it
 
 ```bash
@@ -126,7 +165,7 @@ python scripts/demo.py                  # the whole story in one terminal, JWT o
 aws cloudformation deploy --stack-name acb-sts --template-file infra/sts-backend.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides BrokerPrincipalArn=$(aws sts get-caller-identity --query Arn --output text)
-ACB_AWS_TESTS=1 pytest tests/test_aws_live.py -s     # 10 live tests, ~6 min (5 of them waiting on DynamoDB)
+ACB_AWS_TESTS=1 pytest tests/test_aws_live.py -s     # 11 live tests, ~6 min (5 of them waiting on DynamoDB)
 python scripts/demo.py --aws            # real credentials, real AccessDenied, real revocation
 
 # As a service
@@ -146,6 +185,7 @@ See [`policy.example.yaml`](policy.example.yaml). Default deny. Only key hashes 
 - **The resource grammar is tiny on purpose.** One action, one container (bucket, table, model kind), an exact name or a prefix ending in `*`. Every resource type has that shape, so containment is one prefix check you can trust, and nothing a caller sends can become IAM syntax.
 - **A prefix should end at a delimiter.** `tenant-42*` also matches `tenant-420`, and `reports*` also matches `reports-archive/`. `check-policy` warns about both.
 - **DynamoDB grants never include `Scan`.** A scan names no partition key, and IAM's `ForAllValues` test is true when the key is absent. The session policy also requires the key to be present, so the grant fails closed if an action is ever added by mistake.
+- **A secret an agent can read is a secret in its transcript.** The MCP server hands the model a file path, not a key, and offers no tool that could approve a request.
 - **IAM is the backstop, the broker is the precision.** The ceiling role caps every STS credential even if this code is wrong.
 - **The audit log is tamper-evident, not tamper-proof.** Each line hashes the one before it. Someone with write access could rewrite the whole file, so in production, ship the head hash (`/healthz` returns it) to CloudWatch or S3 Object Lock.
 
@@ -167,14 +207,15 @@ What's still open:
 - **The canary only probes S3.** It does not confirm that a DynamoDB, Secrets Manager or Bedrock session is dead; the audit record says so.
 - **DynamoDB grants cover string partition keys on the table itself.** No indexes, no numeric keys, no per-attribute limits.
 - **The audit chain proves order and integrity, not that nothing was withheld.** Export the head hash (`/healthz`) to an append-only store (CloudWatch, S3 Object Lock) to close that.
+- **Over HTTP, the MCP server returns credentials in the tool result**, where the model and its transcript can see them. Keeping them out of context needs the local stdio server.
+- **The stdio MCP server signs in with AWS IAM or an API key.** OIDC works only over HTTP, where the caller's bearer token is passed through.
 - **Approvers still use API keys.** Signed, single-use approval links over Slack/Telegram are on the roadmap.
 
 ## Roadmap
 
 1. Approvals over Slack/Telegram with signed, single-use links; approver SSO.
-2. MCP server so an agent framework can request grants as a tool.
-3. Audit head export to S3 Object Lock; container image + ECS deploy.
+2. Audit head export to S3 Object Lock; container image + ECS deploy.
 
-Done: more resource types (DynamoDB items, Secrets Manager secrets, Bedrock model invocations), in v0.3.
+Done: more resource types (DynamoDB items, Secrets Manager secrets, Bedrock model invocations) in v0.3; the MCP server in v0.4.
 
 MIT licensed.

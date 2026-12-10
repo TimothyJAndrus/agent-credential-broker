@@ -8,3 +8,5 @@ PyYAML==6.0.3
 boto3==1.43.124
 psycopg[binary]==3.3.8
 psycopg-pool==3.3.3
+mcp==2.3.0
+httpx2==2.18.1
