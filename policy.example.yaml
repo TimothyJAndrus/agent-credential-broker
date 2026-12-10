@@ -8,7 +8,7 @@ server_id: acb-prod              # agents' IAM signatures must name this broker 
 
 sts:                             # optional; needed only for rules with backend: sts
   role_arn: arn:aws:iam::123456789012:role/acb-sts-ceiling
-  region: us-west-2
+  region: us-west-2              # where the tables, secrets and models in sts rules live
   probe_bucket: acme-live        # revocation canary reads acme-live/acb-probe/* to confirm a deny landed
 
 approvers:
@@ -34,3 +34,19 @@ agents:
       - {action: read,  resource: "s3://acme-data/kb/internal/*", decision: deny}
       # Real AWS credentials, narrowed per grant by an STS session policy (min 900 s).
       - {action: read,  resource: "s3://acme-live/feeds/*", decision: allow, backend: sts, max_ttl_seconds: 900}
+      # DynamoDB: items by partition key. End the prefix at your delimiter, or tenant-42* also matches tenant-420.
+      - {action: read,  resource: "dynamodb://orders/tenant-42#*", decision: allow, backend: sts, max_ttl_seconds: 900}
+      - {action: write, resource: "dynamodb://orders/tenant-42#notes#*", decision: approve, backend: sts}
+      # Secrets Manager: read only, and a human approves each read.
+      - {action: read,  resource: "secretsmanager://prod/support/*", decision: approve, backend: sts}
+      # Bedrock: one model in the broker's region, or one inference profile.
+      - action: invoke
+        resource: "bedrock://foundation-model/amazon.titan-embed-text-v2:0"
+        decision: allow
+        backend: sts
+        max_ttl_seconds: 900
+      - action: invoke
+        resource: "bedrock://inference-profile/us.amazon.nova-micro-v1:0"
+        decision: allow
+        backend: sts
+        max_ttl_seconds: 900

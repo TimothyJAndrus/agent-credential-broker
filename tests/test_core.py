@@ -24,6 +24,29 @@ from acb.scope import ScopeError, parse
         ("list", "s3://acme-data/reports/x.csv"),  # list needs a prefix
         ("delete", "s3://acme-data/x"),
         ("read", "arn:aws:s3:::acme-data/*"),
+        ("read", "iam://role/admin"),  # a resource type the broker does not know
+        ("read", "S3://acme-data/x"),  # scheme is case-sensitive
+        ("read", "dynamodb://orders"),  # no partition key
+        ("read", "dynamodb://orders/"),  # empty exact key
+        ("read", "dynamodb://or/tenant-a#1"),  # table name too short
+        ("read", "dynamodb://orders/tenant-${aws:PrincipalTag/team}#1"),  # IAM policy variable injection
+        ("read", "dynamodb://orders/tenant-*#1"),  # mid-string wildcard
+        ("read", "dynamodb://orders/tenant-?#1"),  # IAM single-char wildcard
+        ("read", "dynamodb://orders/tenant a"),
+        ("list", "dynamodb://orders/*"),  # no table scans
+        ("invoke", "dynamodb://orders/tenant-a#1"),
+        ("write", "secretsmanager://prod/db"),  # secrets are read only
+        ("read", "secretsmanager://"),  # empty exact name
+        ("read", "secretsmanager://prod/db-??????"),  # the ARN suffix pattern is ours to add, not the caller's
+        ("read", "secretsmanager://prod/*/password"),
+        ("read", "bedrock://foundation-model/amazon.titan-embed-text-v2:0"),  # models are invoked, not read
+        ("invoke", "bedrock://amazon.titan-embed-text-v2:0"),  # needs foundation-model/ or inference-profile/
+        ("invoke", "bedrock://provisioned-model/abc"),
+        ("invoke", "bedrock://foundation-model/"),
+        ("invoke", "bedrock://foundation-model/Anthropic.Claude"),
+        ("invoke", "bedrock://foundation-model/anthropic.*-sonnet"),
+        ("invoke", "bedrock://foundation-model/../inference-profile/x"),
+        ("read", "s3://acme-data/" + "a" * 600),
     ],
 )
 def test_bad_scopes_rejected(action, resource):
@@ -41,6 +64,32 @@ def test_containment():
     exact = parse("read", "s3://acme-data/exports/summary.csv")
     assert parse("read", "s3://acme-data/exports/summary.csv").within(exact)
     assert not parse("read", "s3://acme-data/exports/summary.csv*").within(exact)  # wildcard widens exact
+
+
+def test_containment_never_crosses_service_or_container():
+    ddb = parse("read", "dynamodb://orders/tenant-a#*")
+    assert parse("read", "dynamodb://orders/tenant-a#order-1").within(ddb)
+    assert parse("read", "dynamodb://orders/tenant-a#2026#*").within(ddb)
+    assert not parse("read", "dynamodb://orders/tenant-b#order-1").within(ddb)
+    assert not parse("read", "dynamodb://orders/*").within(ddb)
+    assert not parse("read", "dynamodb://invoices/tenant-a#order-1").within(ddb)  # other table
+    assert not parse("write", "dynamodb://orders/tenant-a#order-1").within(ddb)
+    # Same text after the scheme, different service: never contained, never overlapping.
+    s3 = parse("read", "s3://orders/tenant-a/*")
+    assert not parse("read", "dynamodb://orders/tenant-a/x").within(s3)
+    assert not parse("read", "dynamodb://orders/tenant-a/x").overlaps(s3)
+    sec = parse("read", "secretsmanager://prod/support/*")
+    assert parse("read", "secretsmanager://prod/support/zendesk").within(sec)
+    assert not parse("read", "secretsmanager://prod/*").within(sec)
+    assert parse("read", "secretsmanager://prod/*").overlaps(sec)
+    fm = parse("invoke", "bedrock://foundation-model/anthropic.*")
+    assert parse("invoke", "bedrock://foundation-model/anthropic.claude-haiku-4-5").within(fm)
+    assert not parse("invoke", "bedrock://inference-profile/anthropic.claude-haiku-4-5").within(fm)  # other kind
+    assert not parse("invoke", "bedrock://foundation-model/amazon.nova-micro-v1:0").within(fm)
+    # Round trip: what the store keeps parses back to the same scope.
+    for sc in (ddb, sec, fm, parse("read", "dynamodb://orders/a:b#c")):
+        action, _, resource = str(sc).partition(":")
+        assert parse(action, resource) == sc
 
 
 def test_strictest_rule_wins_and_ttl_is_clamped(env):
@@ -89,6 +138,68 @@ def test_sibling_prefix_warning(tmp_path):
         + "\n    rules:\n      - {action: read, resource: 's3://acme-data/reports*'}\n"
     )
     assert any("reports-archive" in w for w in load(p).warnings)
+
+
+def test_sibling_prefix_warning_for_partition_keys(tmp_path):
+    """tenant-42* also matches tenant-420: warn unless the prefix ends at a delimiter."""
+    p = tmp_path / "p.yaml"
+    head = "version: 1\nagents:\n  a:\n    key_sha256: " + "a" * 64 + "\n    rules:\n"
+    p.write_text(head + "      - {action: read, resource: 'dynamodb://orders/tenant-42*'}\n")
+    assert any("tenant-420" in w for w in load(p).warnings)
+    p.write_text(head + "      - {action: read, resource: 'dynamodb://orders/tenant-42#*'}\n")
+    assert load(p).warnings == []
+
+
+AWS = {"region": "us-west-2", "account": "123456789012"}
+
+
+def test_dynamodb_session_policy_pins_the_partition_key():
+    r = session_policy(parse("read", "dynamodb://orders/tenant-a#order-1"), **AWS)["Statement"]
+    assert len(r) == 1 and r[0]["Resource"] == "arn:aws:dynamodb:us-west-2:123456789012:table/orders"
+    assert r[0]["Action"] == ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"]
+    assert r[0]["Condition"] == {
+        "ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["tenant-a#order-1"]},
+        "Null": {"dynamodb:LeadingKeys": "false"},
+    }
+    w = session_policy(parse("write", "dynamodb://orders/tenant-a#*"), **AWS)["Statement"][0]
+    assert w["Action"] == ["dynamodb:PutItem", "dynamodb:UpdateItem"]
+    assert w["Condition"]["ForAllValues:StringLike"] == {"dynamodb:LeadingKeys": ["tenant-a#*"]}
+    for s in (r[0], w):  # no scan, no delete, no table-level or index access
+        assert not {"dynamodb:Scan", "dynamodb:DeleteItem", "dynamodb:*"} & set(s["Action"])
+        assert "Null" in s["Condition"] and "/index/" not in s["Resource"]
+
+
+def test_secret_session_policy_matches_one_secret_arn():
+    exact = session_policy(parse("read", "secretsmanager://prod/support/zendesk"), **AWS)["Statement"]
+    assert exact == [
+        {
+            "Effect": "Allow",
+            "Action": ["secretsmanager:GetSecretValue"],
+            "Resource": "arn:aws:secretsmanager:us-west-2:123456789012:secret:prod/support/zendesk-??????",
+            "Sid": "AcbGrant",
+        }
+    ]
+    wide = session_policy(parse("read", "secretsmanager://prod/support/*"), **AWS)["Statement"][0]
+    assert wide["Resource"] == "arn:aws:secretsmanager:us-west-2:123456789012:secret:prod/support/*"
+
+
+def test_bedrock_session_policy_for_model_and_profile():
+    fm = session_policy(parse("invoke", "bedrock://foundation-model/amazon.titan-embed-text-v2:0"), **AWS)["Statement"]
+    assert len(fm) == 1 and fm[0]["Action"] == ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    assert fm[0]["Resource"] == "arn:aws:bedrock:us-west-2::foundation-model/amazon.titan-embed-text-v2:0"
+    prof = session_policy(parse("invoke", "bedrock://inference-profile/us.amazon.nova-micro-v1:0"), **AWS)["Statement"]
+    arn = "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.amazon.nova-micro-v1:0"
+    assert [s["Sid"] for s in prof] == ["AcbGrant", "AcbGrant2"] and prof[0]["Resource"] == arn
+    # The models behind the profile are reachable only through that profile:
+    assert prof[1]["Resource"] == "arn:aws:bedrock:*::foundation-model/*"
+    assert prof[1]["Condition"] == {"StringLike": {"bedrock:InferenceProfileArn": arn}}
+
+
+def test_session_policy_needs_region_and_account_outside_s3():
+    with pytest.raises(ValueError, match="region and account"):
+        session_policy(parse("read", "dynamodb://orders/tenant-a#1"))
+    gov = session_policy(parse("read", "secretsmanager://a/b"), "us-gov-west-1", "123456789012", "aws-us-gov")
+    assert gov["Statement"][0]["Resource"].startswith("arn:aws-us-gov:secretsmanager:us-gov-west-1:123456789012:")
 
 
 def test_session_policies_are_exactly_scoped():
@@ -154,3 +265,43 @@ def test_revocation_list_falls_back_to_cutoff_when_too_big():
         }
     ]
     assert len(json.dumps(doc)) < REVOCATION_BUDGET_CHARS
+
+
+def test_canary_needs_its_probe_object():
+    """A missing probe object would make the canary time ListBucket, not object reads. Refuse to guess."""
+    from botocore.exceptions import ClientError
+
+    from acb.backends.sts_backend import ProbeObjectMissing, StsBackend
+
+    class Sts:
+        def assume_role(self, **kw):
+            self.kw = kw
+            return {"Credentials": {"AccessKeyId": "a", "SecretAccessKey": "b", "SessionToken": "c"}}
+
+    class S3:
+        def __init__(self, codes):
+            self.codes = list(codes)
+
+        def get_object(self, **kw):
+            code = self.codes.pop(0)
+            if code:
+                raise ClientError({"Error": {"Code": code}}, "GetObject")
+
+    now = [0.0]
+
+    def backend(codes):
+        return StsBackend(
+            "arn:aws:iam::123456789012:role/acb-ceiling",
+            Sts(),
+            probe_bucket="acme-live",
+            s3_factory=lambda creds: S3(codes),
+            clock=lambda: now[0],
+        )
+
+    with pytest.raises(ProbeObjectMissing, match="s3://acme-live/acb-probe/canary"):
+        backend(["NoSuchKey"]).confirm_revoked("g-1", "reporter", interval=0)
+    b = backend([None, None, "AccessDenied"])
+    assert b.confirm_revoked("g-1", "reporter", interval=0) == 0.0
+    assert b.sts.kw["Tags"][0] == {"Key": "acb_grant", "Value": "g-1"}  # the canary carries the revoked grant's tag
+    with pytest.raises(ClientError):  # anything else is a real failure, not a confirmation
+        backend(["SlowDown"]).confirm_revoked("g-1", "reporter", interval=0)

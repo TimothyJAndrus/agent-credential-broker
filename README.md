@@ -1,6 +1,6 @@
 # agent-credential-broker
 
-**AI agents shouldn't hold standing keys.** This broker gives an agent a credential for one action on one resource, for minutes. A policy decides; risky requests wait for a human; every attempt is written to a tamper-evident log.
+**AI agents shouldn't hold standing keys.** This broker gives an agent a credential for one action on one resource, for minutes: an S3 prefix, one tenant's DynamoDB items, one secret, one Bedrock model. A policy decides; risky requests wait for a human; every attempt is written to a tamper-evident log.
 
 ```
 agent ──POST /v1/grants {read, s3://acme-data/kb/*, "answer ticket #4411"}──▶ broker
@@ -17,7 +17,18 @@ Two backends:
 | Backend | The agent gets | Enforced by | Revocation |
 |---|---|---|---|
 | `jwt` | Ed25519-signed token, scope + expiry in the claims | Your resource server (`/v1/introspect` or JWKS) | Immediate (introspection checks grant state) |
-| `sts` | Real AWS credentials from `AssumeRole` with a **per-grant session policy** | AWS IAM | A tag-matched `Deny` pushed onto the role, then **confirmed** by a canary session (measured 8.6–55 s) |
+| `sts` | Real AWS credentials from `AssumeRole` with a **per-grant session policy** | AWS IAM | A tag-matched `Deny` pushed onto the role, then **confirmed** by a canary session. Measured: about 10 s for S3, Secrets Manager and Bedrock; about 5 minutes for DynamoDB |
+
+What an agent can ask for:
+
+| Resource | Scope | Actions | What the AWS credential can do |
+|---|---|---|---|
+| S3 | `s3://bucket/key` or `s3://bucket/prefix*` | `read`, `write`, `list` | `GetObject`, `PutObject`, or `ListBucket` on that key or prefix |
+| DynamoDB | `dynamodb://table/partition-key` or `...prefix*` | `read`, `write` | `GetItem`, `Query`, `BatchGetItem` (read) or `PutItem`, `UpdateItem` (write), only for matching partition keys. No `Scan`, no delete, no indexes. |
+| Secrets Manager | `secretsmanager://name` or `...prefix*` | `read` | `GetSecretValue` on that secret. No list, describe, or write. |
+| Bedrock | `bedrock://foundation-model/id` or `bedrock://inference-profile/id` | `invoke` | `InvokeModel` and its streaming form (Converse uses the same permission) on that model in the broker's region, or through that one inference profile |
+
+The JWT backend accepts the same scopes and puts them in the token; your resource server decides what they mean.
 
 Part of the **trusted-agent stack**, four small open-source pieces for running AI agents a company can trust:
 
@@ -38,6 +49,10 @@ Part of the **trusted-agent stack**, four small open-source pieces for running A
 | Widen the scope (`s3://acme-data/*`, or `write` with a `read` rule) | `403` |
 | Ask for the folder to reach the one denied file inside it | `403`: deny rules apply when they *overlap* a request, allow rules only when they *contain* it |
 | Path and IAM-syntax injection (`../`, `${aws:username}`, `?`, mid-string `*`) | `400` at parse time, before any policy or IAM document is built |
+| Tenant hop: allowed `tenant-a#*` in a DynamoDB table, asks for `tenant-b#...`, the whole table, or a shorter prefix | `403` |
+| Model swap: allowed one small Bedrock model, asks for a bigger one, a `*`, or the same id through another profile | `403` |
+| Widen a secret read to the folder, or try to write a secret | `403` / `400`. Secrets are read only. |
+| A resource type the broker doesn't know (`iam://`, `kms://`), or the wrong verb for a type (`list` on a table) | `400` |
 | Ask for 12 hours | Clamped to the rule's TTL |
 | `alg: none`, re-signed, or payload-spliced JWTs | Inactive |
 | Agent approves its own request / picks up before approval | `401` / `409`. Agent and approver key tables are disjoint. |
@@ -63,11 +78,21 @@ The trust policy only accepts the broker principal, requires `SourceIdentity` (t
 | `compromised_broker_cannot_escape_the_boundary` | Broker writes `Allow s3:*` on the role (it can). It **can't** remove or swap the boundary, attach `AdministratorAccess`, or rewrite the trust policy. A session with an everything session policy still can't read `payroll/` or delete objects. `iam:SimulatePrincipalPolicy` agrees. |
 | `revocation_is_confirmed_by_canary` | After revoking, the broker mints a canary session carrying the revoked grant's tag and polls until AWS refuses it, then logs `grant.revocation_confirmed` with the seconds it took |
 | `cutoff_fallback_kills_older_sessions_only` | When the revoked list outgrows the inline-policy budget, the broker denies every session issued before now (`aws:TokenIssueTime`). Older credentials die; new ones work. |
+| `dynamodb_grant_is_pinned_to_the_partition_key` | A grant for `tenant-a#order-1` reads that item and nothing else: not `order-2`, not a batch containing it, not `tenant-b`. `Scan`, delete and `DescribeTable` are denied. A whole-table grant still can't read `tenant-b` (ceiling). A write grant can't read. |
+| `secret_grant_reads_one_secret` | One secret by name; the one next to it is denied, as are list, describe and overwrite. A grant for every secret in the account still can't read outside the ceiling's folder. |
+| `bedrock_grant_invokes_one_model` | A model grant invokes that model and can't use an inference profile. A profile grant works through the profile and can't call a model directly. A grant for every model is cut to the ceiling's one. |
+| `canary_refuses_to_measure_without_its_probe_object` | With no object at `acb-probe/canary`, the canary raises instead of reporting a misleading time (see below) |
+| `revocation_time_by_service` | Revokes one grant per service and times how long each real session keeps working |
 | `agent_authenticates_with_its_iam_role` | Real STS verifies a real signature from `acb-sts-agent-test`; replay, wrong-broker and tampered signatures are refused |
 
 Also checked by hand: `AssumeRole` without `SourceIdentity`, or with a foreign tag key, is `AccessDenied`.
 
-**A finding worth knowing:** the tag-matched deny blocked `s3:GetObject` within ~9 s but had **not** blocked `s3:GetBucketLocation` after 90 s. The canary probes with an object read (`acb-probe/*`) for that reason. A revocation canary has to exercise the same kind of call the agent makes.
+**Findings worth knowing** (us-west-2, December 2026):
+
+- **Revocation speed depends on the service.** After the tag-matched deny was written, real sessions were refused after about 10 s on S3 object reads, Secrets Manager and Bedrock, and after about 5 minutes on DynamoDB (308 s, twice). For DynamoDB, treat the credential's lifetime as the bound and keep it at the 900 s minimum.
+- **A revocation canary has to exercise the same kind of call the agent makes.** The canary reads an S3 object, so it speaks for S3 object reads. Every `grant.revocation_confirmed` audit record names what was probed (`probe`) and what the grant was for (`grant_service`).
+- **The canary's probe object must exist.** For a missing key, S3 answers from the caller's `s3:ListBucket` permission, and bucket-level decisions lag: the canary was refused after about 9 s with the object present and about 235 s without it. Earlier, `s3:GetBucketLocation` had not been blocked after 90 s. The broker now raises `ProbeObjectMissing` rather than report that number. Put anything at `acb-probe/canary` once.
+- **Secrets encrypted with the default `aws/secretsmanager` key need no KMS permission in the ceiling.** Secrets under a customer-managed key were not tested; expect to add `kms:Decrypt` for that key to the ceiling.
 
 ## Agent authentication without shared secrets
 
@@ -93,14 +118,15 @@ Set `ACB_DATABASE_URL=postgresql://...` and run as many instances as you like:
 ```bash
 python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements-dev.txt
 docker run -d -p 127.0.0.1:5434:5432 -e POSTGRES_USER=acb -e POSTGRES_PASSWORD=acb postgres:17-alpine
-ACB_TEST_DATABASE_URL=postgresql://acb:acb@127.0.0.1:5434/acb pytest   # 60 tests; live AWS ones skip
+ACB_TEST_DATABASE_URL=postgresql://acb:acb@127.0.0.1:5434/acb pytest   # live AWS tests skip
 python scripts/demo.py                  # the whole story in one terminal, JWT only
 
-# STS backend against your own account
+# STS backend against your own account (adds a demo bucket and an on-demand table; the Bedrock test needs
+# access to amazon.titan-embed-text-v2:0 and us.amazon.nova-micro-v1:0, or pass your own as stack parameters)
 aws cloudformation deploy --stack-name acb-sts --template-file infra/sts-backend.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides BrokerPrincipalArn=$(aws sts get-caller-identity --query Arn --output text)
-ACB_AWS_TESTS=1 pytest tests/test_aws_live.py -s     # 5 live tests, ~1-2 min
+ACB_AWS_TESTS=1 pytest tests/test_aws_live.py -s     # 10 live tests, ~6 min (5 of them waiting on DynamoDB)
 python scripts/demo.py --aws            # real credentials, real AccessDenied, real revocation
 
 # As a service
@@ -117,7 +143,9 @@ See [`policy.example.yaml`](policy.example.yaml). Default deny. Only key hashes 
 
 - **The justification is logged, not evaluated.** If text can change a decision, a prompt injection can. Decisions depend only on who is asking, what they ask for, and for how long.
 - **Credentials are minted at pickup, once.** Approval doesn't create a credential. A leaked grant id is worthless after pickup, and the TTL starts when the credential exists.
-- **The resource grammar is tiny on purpose.** One action, one bucket, an exact key or a prefix ending in `*`. Containment becomes a prefix check you can trust, and nothing a caller sends can become IAM syntax.
+- **The resource grammar is tiny on purpose.** One action, one container (bucket, table, model kind), an exact name or a prefix ending in `*`. Every resource type has that shape, so containment is one prefix check you can trust, and nothing a caller sends can become IAM syntax.
+- **A prefix should end at a delimiter.** `tenant-42*` also matches `tenant-420`, and `reports*` also matches `reports-archive/`. `check-policy` warns about both.
+- **DynamoDB grants never include `Scan`.** A scan names no partition key, and IAM's `ForAllValues` test is true when the key is absent. The session policy also requires the key to be present, so the grant fails closed if an action is ever added by mistake.
 - **IAM is the backstop, the broker is the precision.** The ceiling role caps every STS credential even if this code is wrong.
 - **The audit log is tamper-evident, not tamper-proof.** Each line hashes the one before it. Someone with write access could rewrite the whole file, so in production, ship the head hash (`/healthz` returns it) to CloudWatch or S3 Object Lock.
 
@@ -125,25 +153,28 @@ See [`policy.example.yaml`](policy.example.yaml). Default deny. Only key hashes 
 
 v0.1 listed five limits. Status:
 
-| v0.1 limit | v0.2 |
+| v0.1 limit | Now |
 |---|---|
 | Broker's IAM permission could add an `Allow` to the ceiling role | **Fixed.** Permissions boundary + explicit denies on the broker; proven live with the broker's own credentials |
-| STS revocation not instant | **Narrowed, not eliminated.** IAM propagation is AWS's, not ours: measured 8.6–55 s. The broker now *confirms* each revocation with a canary and records the time, has a `TokenIssueTime` fallback when the list is too big, and short credential lifetimes remain the backstop (STS sessions can be as short as 900 s; set rule TTLs accordingly). |
+| STS revocation not instant | **Narrowed, not eliminated.** IAM propagation is AWS's, not ours: about 10 s on S3, Secrets Manager and Bedrock, about 5 minutes on DynamoDB. The broker now *confirms* each revocation with a canary and records the time, has a `TokenIssueTime` fallback when the list is too big, and short credential lifetimes remain the backstop (STS sessions can be as short as 900 s; set rule TTLs accordingly). |
 | Single process | **Fixed.** PostgreSQL store, shared audit chain, and advisory locks; proven with 3 racing instances |
 | API keys for agents | **Fixed.** AWS IAM and OIDC auth; API keys are optional and for development |
-| S3 only, three actions | **Still true.** Adding a resource type means adding a scope grammar and a session-policy builder. Next. |
+| S3 only, three actions | **Fixed in v0.3.** DynamoDB items, Secrets Manager secrets and Bedrock model invocations, each proven live |
 
 What's still open:
 
-- **Revocation latency is a property of IAM.** If seconds matter, keep TTLs at the 900 s minimum and use the JWT backend, where revocation is immediate, for your own services.
+- **Revocation latency is a property of IAM.** If seconds matter, keep TTLs at the 900 s minimum and use the JWT backend, where revocation is immediate, for your own services. DynamoDB is the slow one: a revoked session kept working for about 5 minutes.
+- **The canary only probes S3.** It does not confirm that a DynamoDB, Secrets Manager or Bedrock session is dead; the audit record says so.
+- **DynamoDB grants cover string partition keys on the table itself.** No indexes, no numeric keys, no per-attribute limits.
 - **The audit chain proves order and integrity, not that nothing was withheld.** Export the head hash (`/healthz`) to an append-only store (CloudWatch, S3 Object Lock) to close that.
 - **Approvers still use API keys.** Signed, single-use approval links over Slack/Telegram are on the roadmap.
 
 ## Roadmap
 
-1. More resource types (DynamoDB items, Secrets Manager secrets, Bedrock model invocations).
-2. Approvals over Slack/Telegram with signed, single-use links; approver SSO.
-3. MCP server so an agent framework can request grants as a tool.
-4. Audit head export to S3 Object Lock; container image + ECS deploy.
+1. Approvals over Slack/Telegram with signed, single-use links; approver SSO.
+2. MCP server so an agent framework can request grants as a tool.
+3. Audit head export to S3 Object Lock; container image + ECS deploy.
+
+Done: more resource types (DynamoDB items, Secrets Manager secrets, Bedrock model invocations), in v0.3.
 
 MIT licensed.

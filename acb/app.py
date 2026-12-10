@@ -35,7 +35,7 @@ log = logging.getLogger("acb")
 
 class GrantRequest(BaseModel):
     action: str = Field(examples=["read"])
-    resource: str = Field(examples=["s3://acme-data/reports/*"])
+    resource: str = Field(examples=["s3://acme-data/reports/*", "dynamodb://orders/tenant-42#*"], max_length=512)
     ttl_seconds: int = Field(default=900, ge=1, le=43200)
     justification: str = Field(min_length=1, max_length=500)
 
@@ -230,17 +230,23 @@ def create_app(
                 pushed = False
         audit.write("grant.revoked", grant=g.id, agent=g.agent, by=who, was=frm, sts_deny_pushed=pushed, sts_mode=mode)
         if pushed and confirm_revocations:
+            # The canary is an S3 object read, so it shows the deny reached S3. Other services pick
+            # the change up on their own schedule; every record names what was probed and what the
+            # grant was for, so "confirmed" is never read as more than it is.
+            probed = {"probe": "s3:GetObject", "grant_service": g.scope.partition(":")[2].partition("://")[0]}
 
             def confirm(gid=g.id, agent_name=g.agent):
                 try:
                     took = sts.confirm_revoked(gid, agent_name)
                 except Exception as e:  # noqa: BLE001 (record any failure in the audit log)
-                    audit.write("grant.revocation_unconfirmed", grant=gid, error=type(e).__name__)
+                    audit.write("grant.revocation_unconfirmed", grant=gid, error=type(e).__name__, **probed)
                     return
                 if took is None:
-                    audit.write("grant.revocation_unconfirmed", grant=gid, reason="timeout or no probe bucket")
+                    audit.write(
+                        "grant.revocation_unconfirmed", grant=gid, reason="timeout or no probe bucket", **probed
+                    )
                 else:
-                    audit.write("grant.revocation_confirmed", grant=gid, seconds=round(took, 1))
+                    audit.write("grant.revocation_confirmed", grant=gid, seconds=round(took, 1), **probed)
 
             run_async(confirm)
         return {"grant": view(store.get(g.id)), "sts_deny_pushed": pushed, "sts_mode": mode}
@@ -326,7 +332,11 @@ def app_from_env() -> FastAPI:
 
         session = boto3.Session(region_name=policy.sts_region)
         sts = StsBackend(
-            policy.sts_role_arn, session.client("sts"), session.client("iam"), probe_bucket=policy.sts_probe_bucket
+            policy.sts_role_arn,
+            session.client("sts"),
+            session.client("iam"),
+            probe_bucket=policy.sts_probe_bucket,
+            region=policy.sts_region,
         )
     aws_v = (
         AwsIamVerifier(policy.server_id, regions=(policy.sts_region,), use_nonce=store.use_nonce)

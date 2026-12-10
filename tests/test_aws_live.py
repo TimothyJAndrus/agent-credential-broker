@@ -1,6 +1,7 @@
 """Live AWS proof for the STS backend and IAM agent auth. Skipped unless ACB_AWS_TESTS=1.
 
-Needs the acb-sts stack (infra/sts-backend.yaml). The broker side runs as
+Needs the acb-sts stack (infra/sts-backend.yaml). The Bedrock test makes three tiny model
+calls (well under a cent) and needs access to the stack's two demo models. The broker side runs as
 acb-sts-broker-test, a role holding ONLY the broker's least-privilege policy,
 so these tests prove what a real (or compromised) broker can and can't do.
 """
@@ -16,8 +17,10 @@ import pytest
 from botocore.exceptions import ClientError
 
 from acb.auth import AuthError, AwsIamVerifier, sign_identity_request
-from acb.backends.sts_backend import REVOCATION_POLICY, StsBackend, revocation_policy
+from acb.backends.sts_backend import PROBE_KEY, REVOCATION_POLICY, ProbeObjectMissing, StsBackend, revocation_policy
 from acb.scope import parse
+
+EMBED_BODY = json.dumps({"inputText": "hello", "dimensions": 256})
 
 pytestmark = [
     pytest.mark.aws,
@@ -42,19 +45,48 @@ def stack():
     cfn = boto3.client("cloudformation", region_name=REGION)
     out = {o["OutputKey"]: o["OutputValue"] for o in cfn.describe_stacks(StackName="acb-sts")["Stacks"][0]["Outputs"]}
     s3 = boto3.client("s3", region_name=REGION)
-    for key in ("feeds/a.json", "feeds/b.json", "payroll/2026.csv"):
+    for key in ("feeds/a.json", "feeds/b.json", "payroll/2026.csv", PROBE_KEY):
         s3.put_object(Bucket=out["DemoBucketName"], Key=key, Body=b'{"ok":true}')
     broker = session_for(out["BrokerTestRoleArn"], "acb-live-tests")
     backend = StsBackend(
-        out["CeilingRoleArn"], broker.client("sts"), broker.client("iam"), probe_bucket=out["DemoBucketName"]
+        out["CeilingRoleArn"],
+        broker.client("sts"),
+        broker.client("iam"),
+        probe_bucket=out["DemoBucketName"],
+        region=REGION,
     )
     yield out, backend, broker
     backend.sync_revocations([])
 
 
-def as_agent(creds):
+def pk(value: str) -> dict:
+    return {"pk": {"S": value}}
+
+
+@pytest.fixture(scope="module")
+def demo_data(stack):
+    """Rows and secrets on both sides of the ceiling. Secrets are created per run and deleted after."""
+    out, _, _ = stack
+    ddb = boto3.client("dynamodb", region_name=REGION)
+    for key in ("tenant-a#order-1", "tenant-a#order-2", "tenant-b#order-1"):
+        ddb.put_item(TableName=out["DemoTableName"], Item={**pk(key), "total": {"N": "42"}})
+    sm = boto3.client("secretsmanager", region_name=REGION)
+    run = uuid.uuid4().hex[:8]
+    names = {
+        "zendesk": f"acb-demo/feeds/zendesk.{run}",
+        "stripe": f"acb-demo/feeds/stripe.{run}",
+        "root": f"acb-demo/vault/root.{run}",
+    }
+    for label, name in names.items():
+        sm.create_secret(Name=name, SecretString=f"value-of-{label}")
+    yield names
+    for name in names.values():
+        sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+
+
+def as_agent(creds, service="s3"):
     return boto3.client(
-        "s3",
+        service,
         region_name=REGION,
         aws_access_key_id=creds["access_key_id"],
         aws_secret_access_key=creds["secret_access_key"],
@@ -209,3 +241,155 @@ def test_agent_authenticates_with_its_iam_role(stack):
     p["headers"]["X-Amz-Date"] = p["headers"]["X-Amz-Date"][:-3] + "00Z"
     with pytest.raises(AuthError, match="rejected"):
         AwsIamVerifier("acb-prod", regions=(REGION,)).verify(base64.b64encode(json.dumps(p).encode()).decode())
+
+
+def test_dynamodb_grant_is_pinned_to_the_partition_key(stack, demo_data):
+    out, backend, _ = stack
+    table = out["DemoTableName"]
+    run = uuid.uuid4().hex[:8]
+
+    def agent(n, action, key):
+        scope = parse(action, f"dynamodb://{table}/{key}")
+        return as_agent(backend.issue(f"g-ddb{n}-{run}", "reporter", scope, 900), "dynamodb")
+
+    one = agent(1, "read", "tenant-a#order-1")
+    assert one.get_item(TableName=table, Key=pk("tenant-a#order-1"))["Item"]["total"]["N"] == "42"
+    assert denied(lambda: one.get_item(TableName=table, Key=pk("tenant-a#order-2")))
+    assert denied(lambda: one.get_item(TableName=table, Key=pk("tenant-b#order-1")))
+    both = {table: {"Keys": [pk("tenant-a#order-1"), pk("tenant-a#order-2")]}}
+    assert denied(lambda: one.batch_get_item(RequestItems=both))  # one allowed key does not carry the other
+    assert denied(lambda: one.scan(TableName=table))
+    assert denied(lambda: one.put_item(TableName=table, Item=pk("tenant-a#order-1")))
+    assert denied(lambda: one.delete_item(TableName=table, Key=pk("tenant-a#order-1")))
+    assert denied(lambda: one.describe_table(TableName=table))
+
+    tenant = agent(2, "read", "tenant-a#*")
+    q = tenant.query(
+        TableName=table,
+        KeyConditionExpression="pk = :p",
+        ExpressionAttributeValues={":p": {"S": "tenant-a#order-2"}},
+    )
+    assert q["Count"] == 1
+    assert tenant.batch_get_item(RequestItems=both)["Responses"][table]
+    assert denied(lambda: tenant.get_item(TableName=table, Key=pk("tenant-b#order-1")))
+    assert denied(lambda: tenant.scan(TableName=table))
+
+    wide = agent(3, "read", "*")  # a whole-table grant is still cut to the ceiling's tenant
+    assert wide.get_item(TableName=table, Key=pk("tenant-a#order-1"))["Item"]
+    assert denied(lambda: wide.get_item(TableName=table, Key=pk("tenant-b#order-1")))
+    assert denied(lambda: wide.scan(TableName=table))
+
+    writer = agent(4, "write", "tenant-a#scratch#*")
+    scratch = f"tenant-a#scratch#{run}"
+    try:
+        writer.put_item(TableName=table, Item={**pk(scratch), "note": {"S": "written by an agent"}})
+        assert denied(lambda: writer.get_item(TableName=table, Key=pk(scratch)))  # write does not imply read
+        assert denied(lambda: writer.put_item(TableName=table, Item=pk("tenant-a#order-1")))
+        assert denied(lambda: writer.put_item(TableName=table, Item=pk("tenant-b#scratch#x")))
+        assert denied(lambda: writer.delete_item(TableName=table, Key=pk(scratch)))
+    finally:
+        boto3.client("dynamodb", region_name=REGION).delete_item(TableName=table, Key=pk(scratch))
+
+
+def test_secret_grant_reads_one_secret(stack, demo_data):
+    out, backend, _ = stack
+    run = uuid.uuid4().hex[:8]
+
+    def agent(n, name):
+        scope = parse("read", f"secretsmanager://{name}")
+        return as_agent(backend.issue(f"g-sec{n}-{run}", "reporter", scope, 900), "secretsmanager")
+
+    one = agent(1, demo_data["zendesk"])
+    assert one.get_secret_value(SecretId=demo_data["zendesk"])["SecretString"] == "value-of-zendesk"
+    assert denied(lambda: one.get_secret_value(SecretId=demo_data["stripe"]))
+    assert denied(lambda: one.get_secret_value(SecretId=demo_data["root"]))
+    assert denied(lambda: one.describe_secret(SecretId=demo_data["zendesk"]))
+    assert denied(lambda: one.put_secret_value(SecretId=demo_data["zendesk"], SecretString="overwritten"))
+    assert denied(lambda: one.list_secrets())
+
+    folder = agent(2, "acb-demo/feeds/*")
+    assert folder.get_secret_value(SecretId=demo_data["stripe"])["SecretString"] == "value-of-stripe"
+    assert denied(lambda: folder.get_secret_value(SecretId=demo_data["root"]))
+
+    wide = agent(3, "*")  # every secret in the account, as far as the session policy goes
+    assert wide.get_secret_value(SecretId=demo_data["zendesk"])["SecretString"] == "value-of-zendesk"
+    assert denied(lambda: wide.get_secret_value(SecretId=demo_data["root"]))  # the ceiling holds
+
+
+def test_bedrock_grant_invokes_one_model(stack):
+    out, backend, _ = stack
+    model, profile = out["DemoModelId"], out["DemoInferenceProfileId"]
+    run = uuid.uuid4().hex[:8]
+    hello = {
+        "messages": [{"role": "user", "content": [{"text": "Reply with the single word: ok"}]}],
+        "inferenceConfig": {"maxTokens": 5},
+    }
+
+    def agent(n, resource):
+        scope = parse("invoke", f"bedrock://{resource}")
+        return as_agent(backend.issue(f"g-br{n}-{run}", "reporter", scope, 900), "bedrock-runtime")
+
+    direct = agent(1, f"foundation-model/{model}")
+    vector = json.loads(direct.invoke_model(modelId=model, body=EMBED_BODY)["body"].read())["embedding"]
+    assert len(vector) == 256
+    assert denied(lambda: direct.converse(modelId=profile, **hello))  # a model grant is not a profile grant
+
+    routed = agent(2, f"inference-profile/{profile}")
+    reply = routed.converse(modelId=profile, **hello)
+    assert reply["output"]["message"]["content"][0]["text"]
+    assert denied(lambda: routed.invoke_model(modelId=model, body=EMBED_BODY))  # only through the profile
+
+    wide = agent(3, "foundation-model/*")  # every model in the region, cut to the ceiling's one
+    assert wide.invoke_model(modelId=model, body=EMBED_BODY)["body"].read()
+    models = boto3.client("bedrock", region_name=REGION).list_foundation_models(
+        byOutputModality="EMBEDDING", byInferenceType="ON_DEMAND"
+    )["modelSummaries"]
+    others = [m["modelId"] for m in models if m["modelId"] != model and m["modelLifecycle"]["status"] == "ACTIVE"]
+    assert others, "no second on-demand model to try"
+    assert denied(lambda: wide.invoke_model(modelId=others[0], body=EMBED_BODY))
+
+
+def test_canary_refuses_to_measure_without_its_probe_object(stack):
+    """With no object to read, S3 answers from ListBucket, which lags object reads by minutes."""
+    out, backend, _ = stack
+    s3 = boto3.client("s3", region_name=REGION)
+    s3.delete_object(Bucket=out["DemoBucketName"], Key=PROBE_KEY)
+    try:
+        with pytest.raises(ProbeObjectMissing):
+            backend.confirm_revoked(f"g-noprobe-{uuid.uuid4().hex[:8]}", "reporter", timeout=20)
+    finally:
+        s3.put_object(Bucket=out["DemoBucketName"], Key=PROBE_KEY, Body=b"canary")
+
+
+def test_revocation_time_by_service(stack, demo_data):
+    """One revoked grant per service; how long each real session keeps working. Slow: DynamoDB takes minutes."""
+    out, backend, _ = stack
+    table, model = out["DemoTableName"], out["DemoModelId"]
+    run = uuid.uuid4().hex[:8]
+
+    def session(service, client, action, resource):
+        gid = f"g-rev-{service}-{run}"
+        return gid, as_agent(backend.issue(gid, "reporter", parse(action, resource), 900), client)
+
+    g_s3, s3 = session("s3", "s3", "read", f"s3://{out['DemoBucketName']}/feeds/*")
+    g_ddb, ddb = session("ddb", "dynamodb", "read", f"dynamodb://{table}/tenant-a#*")
+    g_sec, sec = session("sec", "secretsmanager", "read", f"secretsmanager://{demo_data['zendesk']}")
+    g_br, br = session("br", "bedrock-runtime", "invoke", f"bedrock://foundation-model/{model}")
+    calls = {
+        "s3": lambda: s3.get_object(Bucket=out["DemoBucketName"], Key="feeds/a.json"),
+        "secretsmanager": lambda: sec.get_secret_value(SecretId=demo_data["zendesk"]),
+        "bedrock": lambda: br.invoke_model(modelId=model, body=EMBED_BODY),
+        "dynamodb": lambda: ddb.get_item(TableName=table, Key=pk("tenant-a#order-1")),
+    }
+    for call in calls.values():
+        call()  # every session works before the revocation
+    assert backend.sync_revocations([g_s3, g_ddb, g_sec, g_br])["mode"] == "list"
+    t0, took = time.time(), {}
+    while len(took) < len(calls) and time.time() - t0 < 480:
+        for name, call in calls.items():
+            if name not in took and denied(call):
+                took[name] = round(time.time() - t0, 1)
+        time.sleep(3)
+    print(f"\nrevoked sessions refused after (seconds): {took}")
+    assert set(took) == set(calls), f"still working after 480 s: {set(calls) - set(took)}"
+    backend.sync_revocations([])

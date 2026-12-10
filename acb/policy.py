@@ -175,11 +175,9 @@ def load(path: str | Path) -> Policy:
                 raise PolicyError(f"{where}: STS sessions last at least 900 seconds; set max_ttl_seconds >= 900")
             if backend == "sts" and not policy.sts_role_arn:
                 raise PolicyError(f"{where}: backend sts needs sts.role_arn")
-            if scope.wildcard and scope.prefix and not scope.prefix.endswith("/"):
-                policy.warnings.append(
-                    f"{where}: {scope.resource} also matches siblings such as "
-                    f"{scope.prefix}-archive/; end the prefix with '/' if you mean a folder"
-                )
+            hint = scope.sibling_hint()
+            if hint:
+                policy.warnings.append(f"{where}: {scope.resource} also matches siblings such as {hint}")
             rules.append(Rule(scope, decision, ttl, backend))
         policy.agents[name] = rules
     return policy
