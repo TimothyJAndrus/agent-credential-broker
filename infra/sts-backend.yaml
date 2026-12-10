@@ -9,6 +9,14 @@ Parameters:
     Type: String
     Description: IAM user or role ARN the broker runs as. Only it may assume the ceiling role.
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
+  ExtraBrokerPrincipalArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional second broker principal that may assume the ceiling role, for example the ECS
+      task role from infra/ecs.yaml. Must be a role without a path. Empty (the default) leaves
+      the trust policy exactly as it is without this parameter.
+    AllowedPattern: "^$|^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_-]+$"
   DemoModelId:
     Type: String
     Default: "amazon.titan-embed-text-v2:0"
@@ -17,6 +25,9 @@ Parameters:
     Type: String
     Default: "us.amazon.nova-micro-v1:0"
     Description: An inference profile the ceiling lets agents invoke through.
+
+Conditions:
+  HasExtraBrokerPrincipal: !Not [!Equals [!Ref ExtraBrokerPrincipalArn, ""]]
 
 Resources:
   DemoBucket:
@@ -146,6 +157,7 @@ Resources:
                 "aws:PrincipalArn":
                   - !Ref BrokerPrincipalArn
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/${AWS::StackName}-broker-test"
+                  - !If [HasExtraBrokerPrincipal, !Ref ExtraBrokerPrincipalArn, !Ref "AWS::NoValue"]
           - Sid: OnlyBrokerTagKeys
             Effect: Deny
             Principal: {AWS: !Ref "AWS::AccountId"}

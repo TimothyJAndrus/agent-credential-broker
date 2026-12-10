@@ -1,6 +1,8 @@
 """Live AWS proof for the STS backend and IAM agent auth. Skipped unless ACB_AWS_TESTS=1.
 
-Needs the acb-sts stack (infra/sts-backend.yaml). The Bedrock test makes three tiny model
+Needs the acb-sts stack (infra/sts-backend.yaml). The audit checkpoint test at the end also
+needs the ECS stack (infra/ecs.yaml, deployed by scripts/deploy_ecs.sh) and skips without it.
+The Bedrock test makes three tiny model
 calls (well under a cent) and needs access to the stack's two demo models. The broker side runs as
 acb-sts-broker-test, a role holding ONLY the broker's least-privilege policy,
 so these tests prove what a real (or compromised) broker can and can't do.
@@ -453,3 +455,114 @@ def test_mcp_file_delivery_works_with_the_aws_cli(stack, tmp_path):
         "grant.issued",
         "grant.denied",
     ]
+
+
+# --- audit head export to S3 Object Lock -----------------------------------------------------
+
+ECS_STACK = os.environ.get("ACB_ECS_STACK", "acb-ecs")
+
+
+@pytest.fixture(scope="module")
+def audit_stack():
+    cfn = boto3.client("cloudformation", region_name=REGION)
+    try:
+        outputs = cfn.describe_stacks(StackName=ECS_STACK)["Stacks"][0].get("Outputs", [])
+    except ClientError:
+        pytest.skip(f"stack {ECS_STACK} is not deployed (scripts/deploy_ecs.sh); set ACB_ECS_STACK to use another")
+    out = {o["OutputKey"]: o["OutputValue"] for o in outputs}
+    if "AuditTestRoleArn" not in out:
+        pytest.skip(f"stack {ECS_STACK} was deployed without TestPrincipalArn, so there is no AuditTestRole")
+    return out
+
+
+def test_audit_checkpoint_is_locked_and_the_broker_cannot_remove_it(audit_stack, tmp_path):
+    """A checkpoint lands with retention, and neither the broker nor an admin without bypass can remove it.
+
+    The writer is the stack's AuditTestRole: the task role's audit-bucket policy and nothing else.
+    Each run leaves two small object versions behind, locked for the bucket's retention period;
+    scripts/teardown_ecs.sh removes them (GOVERNANCE mode only). Nothing here uses governance bypass
+    successfully, so this test never deletes a locked version.
+    """
+    from acb.audit import AuditLog
+    from acb.audit_export import AuditHeadExporter, S3CheckpointStore, read_records, snapshot, verify_checkpoints
+
+    bucket = audit_stack["AuditBucketName"]
+    writer = session_for(audit_stack["AuditTestRoleArn"], "acb-live-audit").client("s3")
+    admin = boto3.client("s3", region_name=REGION)
+    server_id = f"acb-live-{uuid.uuid4().hex[:8]}"  # this run's checkpoints only; the service shares the prefix
+
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    for i in range(3):
+        audit.write("live.test", n=i)
+    store = S3CheckpointStore(writer, bucket, "audit-head/")  # no explicit mode: the bucket default applies
+    exporter = AuditHeadExporter(audit, store, server_id)
+    key = exporter.export_once()
+    assert key, exporter.status()
+
+    # 1. Written, with retention, without the writer ever naming a lock mode.
+    head = admin.head_object(Bucket=bucket, Key=key)
+    version = head["VersionId"]
+    default = admin.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"]["Rule"]["DefaultRetention"]
+    assert head["ObjectLockMode"] == default["Mode"] and default["Mode"] in ("GOVERNANCE", "COMPLIANCE")
+    assert head["ObjectLockRetainUntilDate"] > datetime.now(UTC) + timedelta(hours=1)
+    body = json.loads(admin.get_object(Bucket=bucket, Key=key, VersionId=version)["Body"].read())
+    assert (body["server_id"], body["head"], body["records"]) == (server_id, audit.head, 3)
+    print(
+        f"\n  checkpoint s3://{bucket}/{key} locked {head['ObjectLockMode']} until {head['ObjectLockRetainUntilDate']}"
+    )
+
+    # 2. The broker's permissions cannot delete it, bypass the lock, shorten it, hide it, or read it.
+    sooner = {"Mode": default["Mode"], "RetainUntilDate": datetime.now(UTC) + timedelta(minutes=5)}
+    for name, attempt in {
+        "delete the version": lambda: writer.delete_object(Bucket=bucket, Key=key, VersionId=version),
+        "delete with governance bypass": lambda: writer.delete_object(
+            Bucket=bucket, Key=key, VersionId=version, BypassGovernanceRetention=True
+        ),
+        "hide it behind a delete marker": lambda: writer.delete_object(Bucket=bucket, Key=key),
+        "shorten the retention": lambda: writer.put_object_retention(
+            Bucket=bucket, Key=key, VersionId=version, Retention=sooner
+        ),
+        "shorten with governance bypass": lambda: writer.put_object_retention(
+            Bucket=bucket, Key=key, VersionId=version, Retention=sooner, BypassGovernanceRetention=True
+        ),
+        "read it back": lambda: writer.get_object(Bucket=bucket, Key=key),
+        "write outside the prefix": lambda: writer.put_object(Bucket=bucket, Key="elsewhere/x.json", Body=b"{}"),
+    }.items():
+        assert denied(attempt), f"the broker's audit permissions were able to: {name}"
+
+    # 3. Object Lock itself: an administrator who does not ask for the bypass is refused too.
+    assert denied(lambda: admin.delete_object(Bucket=bucket, Key=key, VersionId=version))
+    assert refused(lambda: admin.put_object_retention(Bucket=bucket, Key=key, VersionId=version, Retention=sooner))
+
+    # 4. Exporting the same head again adds nothing (conditional write).
+    assert store.put(server_id, snapshot(audit)) == (key, False)
+    listed = admin.list_object_versions(Bucket=bucket, Prefix=key)
+    assert [v["VersionId"] for v in listed.get("Versions", [])] == [version] and not listed.get("DeleteMarkers")
+
+    # 5. "Overwriting" is only ever a new version. The locked original is still there, byte for byte,
+    #    and the verifier checks every version, so the forgery is what fails.
+    operator = S3CheckpointStore(admin, bucket, "audit-head/")
+    ok, checked, msg = verify_checkpoints(read_records(audit.path), operator.list(), server_id)
+    assert ok and checked == 1, msg
+    forged = {**body, "head": "f" * 64}
+    writer.put_object(Bucket=bucket, Key=key, Body=json.dumps(forged).encode())  # PutObject is all it has
+    still = admin.get_object(Bucket=bucket, Key=key, VersionId=version)["Body"].read()
+    assert json.loads(still) == body
+    ok, checked, msg = verify_checkpoints(read_records(audit.path), operator.list(), server_id)
+    assert not ok and key in msg and "rewritten after this export" in msg
+
+    # 6. And the point of it all: rewrite the local chain, and the surviving original gives it away.
+    lines = audit.path.read_text().splitlines()
+    audit.path.write_text("\n".join(lines[:2]) + "\n")
+    checkpoints = [c for c in operator.list() if c.version_id == version]
+    ok, _, msg = verify_checkpoints(read_records(audit.path), checkpoints, server_id)
+    assert not ok and "truncated" in msg
+
+
+def refused(fn) -> bool:
+    """Denied, or rejected as an invalid Object Lock change. Either way it did not happen."""
+    try:
+        fn()
+    except ClientError as e:
+        return e.response["Error"]["Code"] in ("AccessDenied", "InvalidRequest", "InvalidArgument")
+    return False
