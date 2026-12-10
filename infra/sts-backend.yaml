@@ -1,14 +1,22 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   agent-credential-broker STS backend: a ceiling role the broker assumes with
-  per-grant session policies, plus a demo bucket. The role's own policy is the
-  hard upper bound; session policies only narrow it.
+  per-grant session policies, plus a demo bucket and table. The role's own policy
+  is the hard upper bound; session policies only narrow it.
 
 Parameters:
   BrokerPrincipalArn:
     Type: String
     Description: IAM user or role ARN the broker runs as. Only it may assume the ceiling role.
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
+  DemoModelId:
+    Type: String
+    Default: "amazon.titan-embed-text-v2:0"
+    Description: A foundation model the ceiling lets agents invoke directly in this region.
+  DemoInferenceProfileId:
+    Type: String
+    Default: "us.amazon.nova-micro-v1:0"
+    Description: An inference profile the ceiling lets agents invoke through.
 
 Resources:
   DemoBucket:
@@ -31,6 +39,17 @@ Resources:
       LifecycleConfiguration:
         Rules:
           - {Id: expire-noncurrent, Status: Enabled, NoncurrentVersionExpiration: {NoncurrentDays: 7}}
+
+  # On-demand billing: costs nothing while idle. Partition keys look like tenant-a#order-1.
+  DemoTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub "${AWS::StackName}-demo"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pk, AttributeType: S}]
+      KeySchema: [{AttributeName: pk, KeyType: HASH}]
 
   DemoBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -78,6 +97,35 @@ Resources:
             Action: s3:ListBucket
             Resource: !GetAtt DemoBucket.Arn
             Condition: {StringLike: {"s3:prefix": ["acb-probe/*"]}}
+          - Sid: TenantAItems
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:Query
+              - dynamodb:BatchGetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+            Resource: !GetAtt DemoTable.Arn
+            Condition:
+              "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["tenant-a#*"]}
+              "Null": {"dynamodb:LeadingKeys": "false"}
+          - Sid: FeedSecrets
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:acb-demo/feeds/*"
+          - Sid: DemoModels
+            Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${DemoModelId}"
+              - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${DemoInferenceProfileId}"
+          - Sid: DemoModelsBehindTheProfile
+            Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource: !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+            Condition:
+              StringLike:
+                "bedrock:InferenceProfileArn": !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${DemoInferenceProfileId}"
 
   CeilingRole:
     Type: AWS::IAM::Role
@@ -137,6 +185,35 @@ Resources:
                 Action: s3:ListBucket
                 Resource: !GetAtt DemoBucket.Arn
                 Condition: {StringLike: {"s3:prefix": ["acb-probe/*"]}}
+              - Sid: TenantAItems
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt DemoTable.Arn
+                Condition:
+                  "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["tenant-a#*"]}
+                  "Null": {"dynamodb:LeadingKeys": "false"}
+              - Sid: FeedSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:acb-demo/feeds/*"
+              - Sid: DemoModels
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${DemoModelId}"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${DemoInferenceProfileId}"
+              - Sid: DemoModelsBehindTheProfile
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                Condition:
+                  StringLike:
+                    "bedrock:InferenceProfileArn": !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${DemoInferenceProfileId}"
 
   BrokerPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -206,4 +283,7 @@ Outputs:
   BrokerTestRoleArn: {Value: !GetAtt BrokerTestRole.Arn}
   AgentTestRoleArn: {Value: !GetAtt AgentTestRole.Arn}
   DemoBucketName: {Value: !Ref DemoBucket}
+  DemoTableName: {Value: !Ref DemoTable}
+  DemoModelId: {Value: !Ref DemoModelId}
+  DemoInferenceProfileId: {Value: !Ref DemoInferenceProfileId}
   BrokerPolicyArn: {Value: !Ref BrokerPolicy}

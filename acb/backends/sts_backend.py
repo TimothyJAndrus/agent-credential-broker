@@ -1,5 +1,10 @@
 """STS backend: real AWS credentials, narrowed per grant with a session policy.
 
+Resource types: S3 objects, DynamoDB items (by partition key), Secrets Manager
+secrets and Bedrock model invocations. Each has one builder below that turns a
+parsed scope into IAM statements; nothing a caller sends is copied into a policy
+without passing the scope grammar first.
+
 The broker assumes one pre-created role (the "ceiling") and passes an inline
 session policy built from the grant's scope. AWS grants the intersection of
 the role's permissions and the session policy, so a credential can never do
@@ -46,24 +51,104 @@ MAX_SESSION_POLICY_CHARS = 2048
 REVOCATION_BUDGET_CHARS = 9000
 
 
-def session_policy(scope: Scope) -> dict:
-    """Least-privilege IAM policy for exactly one scope."""
-    obj_arn = f"arn:aws:s3:::{scope.bucket}/{scope.prefix}{'*' if scope.wildcard else ''}"
+def _s3(scope: Scope, region, account, partition) -> list[dict]:
+    obj_arn = f"arn:{partition}:s3:::{scope.container}/{scope.prefix}{'*' if scope.wildcard else ''}"
     if scope.action == "read":
-        stmt = {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": obj_arn}
-    elif scope.action == "write":
-        stmt = {"Effect": "Allow", "Action": ["s3:PutObject"], "Resource": obj_arn}
-    elif scope.action == "list":
-        stmt = {
+        return [{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": obj_arn}]
+    if scope.action == "write":
+        return [{"Effect": "Allow", "Action": ["s3:PutObject"], "Resource": obj_arn}]
+    if scope.action == "list":
+        return [
+            {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket"],
+                "Resource": f"arn:{partition}:s3:::{scope.container}",
+                "Condition": {"StringLike": {"s3:prefix": [f"{scope.prefix}*"]}},
+            }
+        ]
+    raise ValueError(f"no session policy for action {scope.action!r}")
+
+
+def _dynamodb(scope: Scope, region, account, partition) -> list[dict]:
+    """Items under one partition key value (or prefix), enforced by dynamodb:LeadingKeys.
+
+    Only operations that always name a partition key are allowed. Scan is never included:
+    it carries no LeadingKeys, and a ForAllValues condition is true for a missing key.
+    The Null check makes that fail closed even if an action is added here by mistake.
+    """
+    actions = {
+        "read": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem"],
+        "write": ["dynamodb:PutItem", "dynamodb:UpdateItem"],
+    }[scope.action]
+    op = "ForAllValues:StringLike" if scope.wildcard else "ForAllValues:StringEquals"
+    return [
+        {
             "Effect": "Allow",
-            "Action": ["s3:ListBucket"],
-            "Resource": f"arn:aws:s3:::{scope.bucket}",
-            "Condition": {"StringLike": {"s3:prefix": [f"{scope.prefix}*"]}},
+            "Action": actions,
+            "Resource": f"arn:{partition}:dynamodb:{region}:{account}:table/{scope.container}",
+            "Condition": {
+                op: {"dynamodb:LeadingKeys": [f"{scope.prefix}{'*' if scope.wildcard else ''}"]},
+                "Null": {"dynamodb:LeadingKeys": "false"},
+            },
         }
-    else:  # parse() makes this unreachable; fail closed anyway
-        raise ValueError(f"no session policy for action {scope.action!r}")
-    stmt["Sid"] = "AcbGrant"
-    return {"Version": "2012-10-17", "Statement": [stmt]}
+    ]
+
+
+def _secretsmanager(scope: Scope, region, account, partition) -> list[dict]:
+    """One secret by name, or every secret under a name prefix. Read only.
+
+    Secrets Manager appends '-' and six random characters to the name in the ARN, so an
+    exact name becomes ``name-??????``. That cannot match a different secret: any other
+    name of the same length is a different string, and any other length cannot fit.
+    """
+    tail = "*" if scope.wildcard else "-??????"
+    arn = f"arn:{partition}:secretsmanager:{region}:{account}:secret:{scope.prefix}{tail}"
+    return [{"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"], "Resource": arn}]
+
+
+def _bedrock(scope: Scope, region, account, partition) -> list[dict]:
+    """Invoke one model (or id prefix), in the broker's region or through one inference profile.
+
+    A foundation-model grant is pinned to the broker's region. An inference-profile grant
+    allows the profile itself, plus the models behind it in whatever region the profile
+    routes to, but only when the call arrives through that profile.
+    """
+    actions = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    name = f"{scope.prefix}{'*' if scope.wildcard else ''}"
+    if scope.container == "foundation-model":
+        arn = f"arn:{partition}:bedrock:{region}::foundation-model/{name}"
+        return [{"Effect": "Allow", "Action": actions, "Resource": arn}]
+    if scope.container == "inference-profile":
+        profile = f"arn:{partition}:bedrock:{region}:{account}:inference-profile/{name}"
+        return [
+            {"Effect": "Allow", "Action": actions, "Resource": profile},
+            {
+                "Effect": "Allow",
+                "Action": actions,
+                "Resource": f"arn:{partition}:bedrock:*::foundation-model/*",
+                "Condition": {"StringLike": {"bedrock:InferenceProfileArn": profile}},
+            },
+        ]
+    raise ValueError(f"no session policy for bedrock resource {scope.container!r}")
+
+
+_BUILDERS = {"s3": _s3, "dynamodb": _dynamodb, "secretsmanager": _secretsmanager, "bedrock": _bedrock}
+
+
+def session_policy(scope: Scope, region: str | None = None, account: str | None = None, partition: str = "aws") -> dict:
+    """Least-privilege IAM policy for exactly one scope.
+
+    S3 ARNs carry no region or account; every other type needs both.
+    """
+    builder = _BUILDERS.get(scope.service)
+    if builder is None:  # parse() makes this unreachable; fail closed anyway
+        raise ValueError(f"no session policy for service {scope.service!r}")
+    if scope.service != "s3" and not (region and account):
+        raise ValueError(f"{scope.service} session policies need the broker's region and account")
+    statements = builder(scope, region, account, partition)
+    for i, stmt in enumerate(statements):
+        stmt["Sid"] = "AcbGrant" if i == 0 else f"AcbGrant{i + 1}"
+    return {"Version": "2012-10-17", "Statement": statements}
 
 
 def revocation_policy(grant_ids: list[str], cutoff: datetime | None = None) -> dict:
@@ -100,18 +185,31 @@ def fit_revocations(grant_ids: list[str], now: datetime) -> tuple[dict, bool]:
     return revocation_policy([], cutoff=now), True
 
 
+class ProbeObjectMissing(RuntimeError):
+    """The revocation canary has nothing to read, so it cannot say when a deny landed."""
+
+
 @dataclass
 class StsBackend:
     role_arn: str
     sts: object  # boto3 STS client (as the broker principal)
     iam: object | None = None  # boto3 IAM client; needed only for revocation
     probe_bucket: str | None = None  # bucket whose acb-probe/ prefix the ceiling lets canaries read
+    region: str | None = None  # where DynamoDB tables, secrets and Bedrock models live; S3 grants don't need it
     s3_factory: object = None  # (creds dict) -> S3 client; injectable for tests
     clock: object = field(default=time.time)
 
     @property
     def role_name(self) -> str:
         return self.role_arn.rsplit("/", 1)[-1]
+
+    @property
+    def partition(self) -> str:
+        return self.role_arn.split(":")[1]
+
+    @property
+    def account(self) -> str:
+        return self.role_arn.split(":")[4]
 
     def _assume(self, session_name: str, agent: str, grant_id: str, policy: dict, ttl: int) -> dict:
         return self.sts.assume_role(
@@ -126,7 +224,7 @@ class StsBackend:
     def issue(self, grant_id: str, agent: str, scope: Scope, ttl: int) -> dict:
         if ttl < MIN_TTL:
             raise ValueError(f"STS sessions last at least {MIN_TTL} seconds")
-        policy = session_policy(scope)
+        policy = session_policy(scope, self.region, self.account, self.partition)
         if len(json.dumps(policy, separators=(",", ":"))) > MAX_SESSION_POLICY_CHARS:
             raise ValueError("session policy too large")
         resp = self._assume(grant_id, agent, grant_id, policy, ttl)
@@ -159,17 +257,22 @@ class StsBackend:
 
         Returns seconds until refusal, or None if it never happened within ``timeout``.
         The canary may only GetObject/ListBucket under ``acb-probe/`` in the probe bucket.
-        A missing probe object answers NoSuchKey (not AccessDenied) because the canary can
-        list that prefix, so only a real deny counts as confirmation.
 
-        Measured on AWS: the tag-matched deny blocks s3:GetObject in ~9 s but did NOT
-        block s3:GetBucketLocation within 90 s, so the canary uses an object call.
+        The probe object must exist (put anything at ``acb-probe/canary`` once). For a
+        missing key S3 answers from the caller's s3:ListBucket permission, and bucket-level
+        decisions pick up a role-policy change minutes after object reads do. Measured:
+        with the object present the canary is refused in about 9 s, the same as a real
+        session reading objects; with it missing, about 235 s. So a missing probe object
+        raises ProbeObjectMissing instead of reporting a number that measures the wrong thing.
+
+        The canary speaks for S3 object reads. Secrets Manager and Bedrock sessions were
+        refused in the same ~10 s; a DynamoDB session kept working for about 5 minutes.
         """
         if not self.probe_bucket:
             return None
         from botocore.exceptions import ClientError
 
-        bucket = f"arn:aws:s3:::{self.probe_bucket}"
+        bucket = f"arn:{self.partition}:s3:::{self.probe_bucket}"
         policy = {
             "Version": "2012-10-17",
             "Statement": [
@@ -195,8 +298,9 @@ class StsBackend:
                 code = e.response["Error"]["Code"]
                 if code in ("AccessDenied", "403"):
                     return self.clock() - t0
-                if code not in ("NoSuchKey", "404"):
-                    raise
+                if code in ("NoSuchKey", "404"):
+                    raise ProbeObjectMissing(f"put an object at s3://{self.probe_bucket}/{PROBE_KEY}") from e
+                raise
             time.sleep(interval)
         return None
 

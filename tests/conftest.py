@@ -35,6 +35,21 @@ agents:
       - {{action: read,  resource: "s3://acme-data/reports/board/salaries.csv", decision: deny}}
       - {{action: read,  resource: "s3://acme-data/exports/summary.csv", decision: allow}}
       - {{action: read,  resource: "s3://acme-live/feeds/*", decision: allow, backend: sts, max_ttl_seconds: 900}}
+      - {{action: read,  resource: "dynamodb://orders/tenant-a#*", decision: allow, backend: sts}}
+      - {{action: write, resource: "dynamodb://orders/tenant-a#*", decision: approve, backend: sts}}
+      - {{action: read,  resource: "dynamodb://orders/tenant-a#billing#*", decision: deny}}
+      - {{action: read,  resource: "secretsmanager://prod/support/*", decision: approve, backend: sts}}
+      - {{action: read,  resource: "secretsmanager://prod/support/root-token", decision: deny}}
+      - action: invoke
+        resource: "bedrock://foundation-model/amazon.titan-embed-text-v2:0"
+        decision: allow
+        backend: sts
+        max_ttl_seconds: 900
+      - action: invoke
+        resource: "bedrock://inference-profile/us.amazon.nova-*"
+        decision: allow
+        backend: sts
+        max_ttl_seconds: 900
   intruder:
     key_sha256: {sha(KEYS["intruder"])}
     rules: []

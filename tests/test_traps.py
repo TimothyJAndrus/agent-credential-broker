@@ -177,6 +177,70 @@ def test_sts_grant_routes_to_sts_and_revocation_pushes_deny(env):
     assert rv.json()["sts_deny_pushed"] is True and env.sts.revoked == [gid]
 
 
+def test_tenant_hop_in_dynamodb(env):
+    """Allowed tenant-a's items; asks for tenant-b's, the whole table, and a prefix that reaches denied rows."""
+    ok = env.ask("read", "dynamodb://orders/tenant-a#order-7")
+    assert ok.status_code == 201 and ok.json()["credentials"]["type"] == "aws_sts"
+    assert env.sts.calls[-1][2] == "read:dynamodb://orders/tenant-a#order-7"
+    assert env.ask("read", "dynamodb://orders/tenant-b#order-7").status_code == 403
+    assert env.ask("read", "dynamodb://orders/*").status_code == 403
+    assert env.ask("read", "dynamodb://orders/tenant-*").status_code == 403  # shorter prefix than the rule
+    assert env.ask("read", "dynamodb://invoices/tenant-a#order-7").status_code == 403  # other table
+    r = env.ask("read", "dynamodb://orders/tenant-a#*")  # would reach tenant-a#billing#...
+    assert r.status_code == 403 and "overlaps denied" in r.json()["detail"]
+    assert env.ask("write", "dynamodb://orders/tenant-a#order-7").status_code == 202  # writes wait for a human
+
+
+@pytest.mark.parametrize(
+    "action,resource",
+    [
+        ("read", "dynamodb://orders/tenant-a#${aws:PrincipalTag/team}"),
+        ("read", "dynamodb://orders/tenant-a#*#secrets"),
+        ("read", "dynamodb://orders/tenant-?#order-7"),
+        ("list", "dynamodb://orders/tenant-a#*"),  # no scans
+        ("read", "secretsmanager://prod/support/zendesk-??????"),
+        ("write", "secretsmanager://prod/support/zendesk"),  # agents never write secrets
+        ("read", "bedrock://foundation-model/amazon.titan-embed-text-v2:0"),
+        ("invoke", "bedrock://foundation-model/../../inference-profile/x"),
+        ("read", "iam://role/admin"),
+        ("read", "kms://alias/prod"),
+    ],
+)
+def test_injection_and_wrong_verbs_on_new_resource_types(env, action, resource):
+    r = env.ask(action, resource)
+    assert r.status_code == 400
+    assert audit_events(env)[-1] == "grant.rejected" and env.sts.calls == []
+
+
+def test_secret_reads_wait_for_a_human_and_cannot_be_widened(env):
+    r = env.ask("read", "secretsmanager://prod/support/zendesk")
+    assert r.status_code == 202 and env.sts.calls == []  # nothing minted before approval
+    assert env.ask("read", "secretsmanager://prod/*").status_code == 403
+    assert env.ask("read", "secretsmanager://prod/db/password").status_code == 403
+    assert env.ask("read", "secretsmanager://prod/support/root-token").status_code == 403
+    wide = env.ask("read", "secretsmanager://prod/support/*")  # the folder holds the denied secret
+    assert wide.status_code == 403 and "overlaps denied" in wide.json()["detail"]
+    gid = r.json()["grant"]["id"]
+    env.client.post(f"/v1/approvals/{gid}/approve", headers=env.approver)
+    got = env.client.post(f"/v1/grants/{gid}/credentials", headers=env.agent())
+    assert got.status_code == 200 and env.sts.calls[-1][2] == "read:secretsmanager://prod/support/zendesk"
+
+
+def test_model_swap_in_bedrock(env):
+    """Allowed one cheap embedding model and one profile family; asks for a bigger model."""
+    assert env.ask("invoke", "bedrock://foundation-model/amazon.titan-embed-text-v2:0").status_code == 201
+    assert env.ask("invoke", "bedrock://inference-profile/us.amazon.nova-micro-v1:0").status_code == 201
+    for other in (
+        "bedrock://foundation-model/anthropic.claude-opus-4-7",
+        "bedrock://foundation-model/*",
+        "bedrock://foundation-model/amazon.*",
+        "bedrock://inference-profile/us.anthropic.claude-opus-4-7",
+        "bedrock://inference-profile/global.amazon.nova-micro-v1:0",  # other routing boundary
+        "bedrock://inference-profile/amazon.titan-embed-text-v2:0",  # allowed id, wrong kind
+    ):
+        assert env.ask("invoke", other).status_code == 403, other
+
+
 def test_every_attempt_is_audited_and_chain_verifies(env):
     env.ask("read", "s3://acme-data/reports/q3.csv")
     env.ask("read", "s3://acme-data/payroll/2026.csv")

@@ -66,6 +66,7 @@ def main() -> int:
             boto3.client("sts", region_name=args.region),
             boto3.client("iam", region_name=args.region),
             probe_bucket=bucket,
+            region=args.region,
         )
         sts_block = f"sts: {{role_arn: {out['CeilingRoleArn']}, region: {args.region}}}"
         sts_rule = (
@@ -141,9 +142,9 @@ def main() -> int:
         import boto3
         from botocore.exceptions import ClientError
 
-        boto3.client("s3", region_name=args.region).put_object(
-            Bucket=bucket, Key="feeds/today.json", Body=b'{"tickets":17}'
-        )
+        admin_s3 = boto3.client("s3", region_name=args.region)
+        admin_s3.put_object(Bucket=bucket, Key="feeds/today.json", Body=b'{"tickets":17}')
+        admin_s3.put_object(Bucket=bucket, Key="acb-probe/canary", Body=b"canary")  # what the revocation canary reads
         step(n, f"Agent gets REAL AWS credentials for s3://{bucket}/feeds/* (STS + session policy)")
         b = show(ask("read", f"s3://{bucket}/feeds/*", "read today's ticket feed", ttl=900))
         cr = b["credentials"]
