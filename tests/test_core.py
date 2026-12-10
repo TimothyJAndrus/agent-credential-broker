@@ -305,3 +305,27 @@ def test_canary_needs_its_probe_object():
     assert b.sts.kw["Tags"][0] == {"Key": "acb_grant", "Value": "g-1"}  # the canary carries the revoked grant's tag
     with pytest.raises(ClientError):  # anything else is a real failure, not a confirmation
         backend(["SlowDown"]).confirm_revoked("g-1", "reporter", interval=0)
+
+
+def test_sqlite_store_reads_survive_concurrent_request_threads():
+    """One connection serves every request thread. A read must not come back empty because another thread wrote."""
+    import threading
+
+    from acb.store import SqliteStore
+
+    misses = []
+    for trial in range(150):
+        store = SqliteStore(":memory:")
+        g = store.create("a", "read:s3://b/k", "jwt", 60, "why", "pending", 900)
+        start = threading.Barrier(8)
+
+        def work(store=store, g=g, start=start, trial=trial):
+            start.wait()
+            if store.get(g.id) is None or not store.pending():
+                misses.append(trial)
+            store.use_nonce(f"n-{trial}", 10)
+
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+    assert misses == []
