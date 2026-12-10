@@ -102,7 +102,7 @@ Also checked by hand: `AssumeRole` without `SourceIdentity`, or with a foreign t
 
 | Method | Header | How it's verified |
 |---|---|---|
-| **AWS IAM** (`aws_principals`) | `X-Agent-AWS-Auth` | The agent signs `sts:GetCallerIdentity` with its own role (ECS task, Lambda, EC2) and sends the **signed headers**, not credentials. The broker forwards it to STS (the broker picks the URL) and learns the ARN from AWS. The signature must cover `X-ACB-Server-ID`, must be under 5 minutes old, and is accepted once. Same pattern as Vault's IAM auth. |
+| **AWS IAM** (`aws_principals`) | `X-Agent-AWS-Auth` | The agent signs `sts:GetCallerIdentity` with its own role (ECS task, Lambda, EC2) and sends the **signed headers**, not credentials. The broker forwards it to STS (the broker picks the URL) and learns the ARN from AWS. The signature must cover `X-ACB-Server-ID`, must be under 5 minutes old, and is accepted once. A signed random `X-ACB-Nonce` header keeps two requests made in the same second from sharing a signature. Same pattern as Vault's IAM auth. |
 | **OIDC** (`oidc`) | `Authorization: Bearer` | Issuer's JWKS, `iss`, `aud`, `exp`, exact `sub` (no wildcards), single-use `jti` |
 | API key (`key_sha256`) | `X-Agent-Key` | Local development. Omit it in production. |
 
@@ -147,6 +147,8 @@ Register it with your agent (stdio):
   "command": "python", "args": ["-m", "acb.mcp_server"],
   "env": {"ACB_URL": "https://broker.internal", "ACB_AWS_SERVER_ID": "acb-prod"}}}}
 ```
+
+Use the full path to the Python that has this repo's dependencies, and add `"PYTHONPATH": "/path/to/agent-credential-broker"` to `env` if the package isn't installed there.
 
 `ACB_AWS_SERVER_ID` makes the server sign in with the agent's own AWS role, fresh for every call. `ACB_AGENT_KEY` is the local-development alternative.
 

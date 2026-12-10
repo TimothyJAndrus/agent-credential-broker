@@ -206,3 +206,28 @@ def test_http_iam_auth_end_to_end(tmp_path):
     assert c.post("/v1/grants", headers={"X-Agent-Key": "anything"}, json=body).status_code == 401  # no key set
     events = [r["event"] for r in audit.records()]
     assert events == ["grant.requested", "grant.issued", "auth.failed"]
+
+
+def test_two_signins_in_the_same_second_have_different_signatures():
+    """SigV4 dates have one-second resolution. Without a signed nonce, an agent making two calls
+    in one second sends the same signature twice and the replay guard refuses the second."""
+    import base64
+    import re
+
+    from botocore.credentials import Credentials
+
+    from acb.auth import NONCE_HEADER, sign_identity_request
+
+    class Session:
+        def get_credentials(self):
+            return Credentials("AKIAEXAMPLEEXAMPLE00", "secret-for-tests-only")
+
+    seen = {}
+    for _ in range(20):  # 20 back-to-back signings: many share a second
+        p = json.loads(base64.b64decode(sign_identity_request(Session(), "acb-prod")))
+        h = {k.lower(): v for k, v in p["headers"].items()}
+        assert NONCE_HEADER.lower() in re.search(r"SignedHeaders=([^,]+)", h["authorization"]).group(1).split(";")
+        sig = re.search(r"Signature=([0-9a-f]{64})", h["authorization"]).group(1)
+        seen.setdefault(h["x-amz-date"], set()).add(sig)
+    assert sum(len(s) for s in seen.values()) == 20  # every signature is unique
+    assert any(len(s) > 1 for s in seen.values())  # ...including ones made in the same second
