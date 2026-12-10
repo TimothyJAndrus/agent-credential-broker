@@ -8,7 +8,8 @@ Three ways an agent can prove who it is; a policy may enable any of them per age
    broker replays that request to STS itself and learns the caller's ARN from
    AWS. The signature covers an ``X-ACB-Server-ID`` header naming this broker,
    so a request signed for one broker can't be replayed at another, and each
-   signature is accepted once. This is the pattern HashiCorp Vault's IAM auth
+   signature is accepted once. A signed random ``X-ACB-Nonce`` header keeps two
+   requests made in the same second from sharing a signature. This is the pattern HashiCorp Vault's IAM auth
    method uses.
 2. **OIDC** (``oidc``): a workload identity token (GitHub Actions, Kubernetes
    service account, any OIDC issuer). The broker checks signature against the
@@ -23,6 +24,7 @@ import base64
 import calendar
 import json
 import re
+import secrets
 import time
 from dataclasses import dataclass
 from xml.etree import ElementTree
@@ -30,6 +32,7 @@ from xml.etree import ElementTree
 import jwt
 
 SERVER_ID_HEADER = "X-ACB-Server-ID"
+NONCE_HEADER = "X-ACB-Nonce"
 STS_BODY = "Action=GetCallerIdentity&Version=2011-06-15"
 MAX_SKEW = 300  # seconds either side of X-Amz-Date
 _ASSUMED = re.compile(r"^arn:aws:sts::(\d{12}):assumed-role/([^/]+)/[^/]+$")
@@ -73,6 +76,10 @@ def sign_identity_request(session, server_id: str, region: str = "us-west-2") ->
         headers={
             "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
             SERVER_ID_HEADER: server_id,
+            # SigV4 timestamps have one-second resolution, so two requests signed in the same
+            # second would carry the same signature and the broker's replay guard would refuse
+            # the second. A signed random header makes every signature unique.
+            NONCE_HEADER: secrets.token_hex(16),
         },
     )
     SigV4Auth(session.get_credentials().get_frozen_credentials(), "sts", region).add_auth(req)

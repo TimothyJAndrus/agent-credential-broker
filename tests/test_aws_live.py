@@ -232,9 +232,12 @@ def test_agent_authenticates_with_its_iam_role(stack):
         v.verify(header)  # replay
     with pytest.raises(AuthError, match="different broker"):
         AwsIamVerifier("acb-staging", regions=(REGION,)).verify(sign_identity_request(agent_sess, "acb-prod", REGION))
+    # Two sign-ins in the same second are both accepted by the same verifier: the signed nonce
+    # header makes their signatures differ, and real STS accepts the extra signed header.
+    first, second = (sign_identity_request(agent_sess, "acb-prod", REGION) for _ in range(2))
+    assert first != second
+    assert v.verify(first) == v.verify(second) == out["AgentTestRoleArn"]
     # Tamper with a signed header after signing -> AWS itself rejects the signature.
-    # (Fresh verifier: two requests signed in the same second share a signature, and the
-    # replay guard above would otherwise refuse it first, which is also correct.)
     import base64
 
     p = json.loads(base64.b64decode(sign_identity_request(agent_sess, "acb-prod", REGION)))
