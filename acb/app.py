@@ -23,10 +23,12 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .audit import AuditLog, PostgresAuditLog
+from .audit_export import exporter_from_env
 from .auth import AuthError, AwsIamVerifier, OidcVerifier
 from .backends.jwt_backend import JwtBackend
 from .backends.sts_backend import StsBackend
-from .policy import Policy, evaluate, load
+from .envconfig import load_policy, signing_key_pem
+from .policy import Policy, evaluate
 from .scope import ScopeError, parse
 from .store import PostgresStore, SqliteStore, open_store
 
@@ -154,7 +156,11 @@ def create_app(
 
     @app.get("/healthz")
     def healthz():
-        return {"ok": True, "version": __version__, "audit_head": audit.head}
+        out = {"ok": True, "version": __version__, "audit_head": audit.head}
+        exporter = getattr(app.state, "audit_exporter", None)  # set by app_from_env when export is on
+        if exporter is not None:
+            out["audit_export"] = exporter.status()
+        return out
 
     @app.get("/.well-known/jwks.json")
     def jwks():
@@ -312,17 +318,20 @@ def app_from_env() -> FastAPI:
 
     ACB_DATABASE_URL=postgresql://... runs the multi-instance store and audit chain;
     otherwise SQLite and a JSONL audit file under ACB_DATA_DIR (one process only).
+    The policy comes from the file ACB_POLICY or the text ACB_POLICY_YAML; the signing key
+    from the file ACB_SIGNING_KEY or the text ACB_SIGNING_KEY_PEM (see envconfig.py).
+    ACB_AUDIT_EXPORT_BUCKET turns on the audit head export (see audit_export.py).
     """
     logging.basicConfig(level=os.environ.get("ACB_LOG_LEVEL", "INFO"))
-    policy = load(os.environ.get("ACB_POLICY", "policy.yaml"))
     data = Path(os.environ.get("ACB_DATA_DIR", "data"))
     data.mkdir(parents=True, exist_ok=True)
+    policy = load_policy(os.environ, data)
     db_url = os.environ.get("ACB_DATABASE_URL", "")
-    key_path = os.environ.get("ACB_SIGNING_KEY")
-    if key_path:
-        jb = JwtBackend.from_pem(Path(key_path).read_bytes())
+    pem = signing_key_pem(os.environ)
+    if pem:
+        jb = JwtBackend.from_pem(pem)
     else:
-        log.warning("ACB_SIGNING_KEY not set: using an ephemeral key; tokens die with the process")
+        log.warning("no signing key set (ACB_SIGNING_KEY or ACB_SIGNING_KEY_PEM): using an ephemeral key")
         jb = JwtBackend.generate()
     store = open_store(db_url) if db_url else SqliteStore(str(data / "grants.db"))
     audit = PostgresAuditLog(store.pool) if isinstance(store, PostgresStore) else AuditLog(data / "audit.jsonl")
@@ -344,7 +353,7 @@ def app_from_env() -> FastAPI:
         else None
     )
     oidc_v = OidcVerifier(use_nonce=store.use_nonce) if policy.oidc_rules else None
-    return create_app(
+    app = create_app(
         policy,
         store,
         audit,
@@ -354,3 +363,7 @@ def app_from_env() -> FastAPI:
         aws_verifier=aws_v,
         oidc_verifier=oidc_v,
     )
+    exporter = exporter_from_env(audit, policy.server_id, os.environ)
+    if exporter is not None:
+        app.state.audit_exporter = exporter.start()
+    return app
