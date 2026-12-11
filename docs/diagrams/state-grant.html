@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Grant lifecycle</title>
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f2f3f5;   /* Mist Ground */
+      --color-ink:     #12151c;   /* Ink */
+      --color-muted:   #4a505e;   /* Slate */
+      --color-accent:  #b8421a;   /* ember-600 */
+      --font-sans:     'Sora', system-ui, sans-serif;
+      --font-serif:    'Sora', system-ui, sans-serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    /* The SVG holds its readable width (min-width == the viewBox width). This
+       wrapper lets a narrow screen scroll the diagram instead of the page. */
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    /* Must come after the svg rule: a media query adds no specificity. */
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">State machine · agent-credential-broker</p>
+    <h1>Grant lifecycle</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 568" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="state-grant-title state-grant-desc">
+        <title id="state-grant-title">Grant lifecycle</title>
+        <desc id="state-grant-desc">State machine of a grant: an allow rule creates it approved and an approve rule creates it pending; a human approval moves pending to approved, minting moves approved to issued exactly once, any of those three can be revoked, and a grant ends denied when a human denies it, an approval arrives after the window, the policy re-check at issue fails, or the backend fails.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4a505e"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#b8421a"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2d4f8a"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#f2f3f5"/>
+
+        <!-- Transitions (drawn first) -->
+        <path d="M342,144 H264 Q256,144 256,152 V192" fill="none" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M354,144 H432 Q440,144 440,152 V192" fill="none" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="296" y1="228" x2="400" y2="228" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="560" y1="228" x2="664" y2="228" stroke="#b8421a" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <path d="M176,192 V72 Q176,64 184,64 H664" fill="none" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M520,192 V96 Q520,88 528,88 H664" fill="none" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="744" y1="192" x2="744" y2="112" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M216,264 V392 Q216,400 224,400 H400" fill="none" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="480" y1="264" x2="480" y2="360" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M744,264 V392 Q744,400 736,400 H560" fill="none" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- Transition labels -->
+        <rect x="260" y="124" width="76" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="298" y="133" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">APPROVE RULE</text>
+        <rect x="360" y="124" width="68" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="394" y="133" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">ALLOW RULE</text>
+        <rect x="322" y="208" width="52" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="348" y="217" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">APPROVE</text>
+        <rect x="576" y="208" width="72" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="612" y="217" fill="#b8421a" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">MINT · ONCE</text>
+        <rect x="378" y="44" width="44" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="400" y="53" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">REVOKE</text>
+        <rect x="528" y="150" width="44" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="550" y="159" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">REVOKE</text>
+        <rect x="752" y="146" width="44" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="774" y="155" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">REVOKE</text>
+        <rect x="268" y="380" width="88" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="312" y="389" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">DENY / EXPIRED</text>
+        <rect x="486" y="306" width="88" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="530" y="315" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">POLICY RECHECK</text>
+        <rect x="606" y="380" width="84" height="12" rx="2" fill="#f2f3f5"/>
+        <text x="648" y="389" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">BACKEND ERROR</text>
+
+        <!-- Annotation callout (margin) -->
+        <text x="40" y="452" fill="#4a505e" font-size="14" font-style="italic" font-family="'Instrument Serif', serif">No timer closes the approval window.</text>
+        <text x="40" y="470" fill="#4a505e" font-size="14" font-style="italic" font-family="'Instrument Serif', serif">An approve after approve_by is what records denied (decided_by: expired).</text>
+        <path d="M 150 438 Q 190 424 244 404" fill="none" stroke="rgba(18,21,28,0.30)" stroke-width="1" stroke-dasharray="4,3"/>
+        <circle cx="244" cy="404" r="2" fill="#12151c"/>
+
+        <!-- Start -->
+        <circle cx="348" cy="144" r="6" fill="#12151c"/>
+
+        <!-- States -->
+        <rect x="136" y="192" width="160" height="72" rx="8" fill="#f2f3f5"/>
+        <rect x="136" y="192" width="160" height="72" rx="8" fill="#ffffff" stroke="#12151c" stroke-width="1"/>
+        <rect x="144" y="200" width="36" height="12" rx="2" fill="transparent" stroke="rgba(18,21,28,0.40)" stroke-width="0.8"/>
+        <text x="162" y="209" fill="#12151c" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STATE</text>
+        <text x="216" y="232" fill="#12151c" font-size="12" font-weight="600" font-family="'Sora', system-ui, sans-serif" text-anchor="middle">pending</text>
+        <text x="216" y="248" fill="#4a505e" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">approve_by = now + window</text>
+        <rect x="400" y="192" width="160" height="72" rx="8" fill="#f2f3f5"/>
+        <rect x="400" y="192" width="160" height="72" rx="8" fill="#ffffff" stroke="#12151c" stroke-width="1"/>
+        <rect x="408" y="200" width="36" height="12" rx="2" fill="transparent" stroke="rgba(18,21,28,0.40)" stroke-width="0.8"/>
+        <text x="426" y="209" fill="#12151c" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STATE</text>
+        <text x="480" y="232" fill="#12151c" font-size="12" font-weight="600" font-family="'Sora', system-ui, sans-serif" text-anchor="middle">approved</text>
+        <text x="480" y="248" fill="#4a505e" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">no credential yet</text>
+        <rect x="664" y="192" width="160" height="72" rx="8" fill="#f2f3f5"/>
+        <rect x="664" y="192" width="160" height="72" rx="8" fill="rgba(184,66,26,0.06)" stroke="#b8421a" stroke-width="1"/>
+        <rect x="672" y="200" width="36" height="12" rx="2" fill="transparent" stroke="rgba(184,66,26,0.50)" stroke-width="0.8"/>
+        <text x="690" y="209" fill="#b8421a" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STATE</text>
+        <text x="744" y="232" fill="#12151c" font-size="12" font-weight="600" font-family="'Sora', system-ui, sans-serif" text-anchor="middle">issued</text>
+        <text x="744" y="248" fill="#4a505e" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">expires_at set</text>
+        <rect x="664" y="40" width="160" height="72" rx="8" fill="#f2f3f5"/>
+        <rect x="664" y="40" width="160" height="72" rx="8" fill="rgba(18,21,28,0.05)" stroke="#4a505e" stroke-width="1"/>
+        <rect x="672" y="48" width="36" height="12" rx="2" fill="transparent" stroke="rgba(74,80,94,0.50)" stroke-width="0.8"/>
+        <text x="690" y="57" fill="#4a505e" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STATE</text>
+        <text x="744" y="80" fill="#12151c" font-size="12" font-weight="600" font-family="'Sora', system-ui, sans-serif" text-anchor="middle">revoked</text>
+        <text x="744" y="96" fill="#4a505e" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">issued + sts: IAM deny</text>
+        <rect x="400" y="360" width="160" height="80" rx="8" fill="#f2f3f5"/>
+        <rect x="400" y="360" width="160" height="80" rx="8" fill="rgba(18,21,28,0.05)" stroke="#4a505e" stroke-width="1"/>
+        <rect x="408" y="368" width="36" height="12" rx="2" fill="transparent" stroke="rgba(74,80,94,0.50)" stroke-width="0.8"/>
+        <text x="426" y="377" fill="#4a505e" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STATE</text>
+        <text x="480" y="400" fill="#12151c" font-size="12" font-weight="600" font-family="'Sora', system-ui, sans-serif" text-anchor="middle">denied</text>
+        <text x="480" y="416" fill="#4a505e" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">decided_by: name, policy,</text>
+        <text x="480" y="430" fill="#4a505e" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">expired or backend-error</text>
+
+        <!-- Legend -->
+        <line x1="40" y1="500" x2="920" y2="500" stroke="rgba(18,21,28,0.10)" stroke-width="0.8"/>
+        <text x="40" y="516" fill="#4a505e" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LEGEND</text>
+        <rect x="40" y="528" width="14" height="10" rx="2" fill="#ffffff" stroke="#12151c" stroke-width="1"/>
+        <text x="60" y="536" fill="#4a505e" font-size="8.5" font-family="'Sora', system-ui, sans-serif">Waiting state</text>
+        <rect x="152" y="528" width="14" height="10" rx="2" fill="rgba(184,66,26,0.06)" stroke="#b8421a" stroke-width="1"/>
+        <text x="172" y="536" fill="#4a505e" font-size="8.5" font-family="'Sora', system-ui, sans-serif">Credential exists</text>
+        <rect x="284" y="528" width="14" height="10" rx="2" fill="rgba(18,21,28,0.05)" stroke="#4a505e" stroke-width="1"/>
+        <text x="304" y="536" fill="#4a505e" font-size="8.5" font-family="'Sora', system-ui, sans-serif">Terminal state</text>
+        <line x1="400" y1="534" x2="428" y2="534" stroke="#4a505e" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="436" y="536" fill="#4a505e" font-size="8.5" font-family="'Sora', system-ui, sans-serif">Transition</text>
+        <line x1="512" y1="534" x2="540" y2="534" stroke="#b8421a" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="548" y="536" fill="#4a505e" font-size="8.5" font-family="'Sora', system-ui, sans-serif">Happy path</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>
