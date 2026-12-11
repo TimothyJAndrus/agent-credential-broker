@@ -298,3 +298,11 @@ def test_teardown_jmespath_queries_do_what_the_script_assumes():
     assert jmespath.search(result_q, {"Deleted": [{}, {}]}) == {"deleted": 2, "refused": 0, "first_error": None}
     refused = {"Errors": [{"Key": "k", "Code": "AccessDenied"}]}
     assert jmespath.search(result_q, refused) == {"deleted": 0, "refused": 1, "first_error": "AccessDenied"}
+
+
+def test_deploy_says_so_when_the_service_does_not_answer(run):
+    """One /32 is allowed by default; behind a NAT pool the caller's next connection may not match it."""
+    rc, out, _ = run("deploy_ecs.sh", "--allowed-cidr", "203.0.113.7/32")
+    assert rc == 0, out  # the stub's URL (the-alb.example) never answers; that is a warning, not a failure
+    assert "did not answer from this machine (allowed range: 203.0.113.7/32)" in out
+    assert "--allowed-cidr set to your provider's range" in out

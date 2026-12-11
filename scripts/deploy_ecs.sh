@@ -199,6 +199,13 @@ say "6/6 outputs"
 aws cloudformation describe-stacks --stack-name "$STACK" \
   --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output table
 URL="$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='ServiceUrl'].OutputValue | [0]" --output text)"
+# One address is allowed by default. Behind a NAT pool the next connection may leave from another one.
+if [[ "$URL" == http* ]] && ! curl -fsS --max-time 10 -o /dev/null "${URL}/healthz" 2>/dev/null; then
+  echo
+  echo "warning: ${URL}/healthz did not answer from this machine (allowed range: ${ALLOWED_CIDR})."
+  echo "         If your network leaves through a NAT pool, one /32 is not enough: run this script"
+  echo "         again with --allowed-cidr set to your provider's range."
+fi
 cat <<EOF
 
 Try it:        curl ${URL}/healthz
