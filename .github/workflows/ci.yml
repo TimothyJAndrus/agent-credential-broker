@@ -29,6 +29,13 @@ jobs:
         run: pytest -v
       - run: python -m acb.cli check-policy policy.example.yaml
       - run: cfn-lint infra/sts-backend.yaml
+      - run: cfn-lint infra/ecs.yaml
+      - name: Deploy and teardown scripts pass shellcheck
+        run: shellcheck scripts/*.sh
+      - name: Container image builds
+        run: docker build -t acb:ci .
+      - name: Container runs read-only and non-root, and issues a grant
+        run: scripts/docker_smoke.sh --image acb:ci --no-build
       - name: Demo runs end to end
         run: python scripts/demo.py
       - name: Dependency audit (fails on any known vulnerability)

@@ -225,6 +225,70 @@ python -m acb.cli hash-key              # prints a new API key and the sha256 fo
 ACB_POLICY=policy.yaml ACB_SIGNING_KEY=signing.pem uvicorn acb.app:app_from_env --factory
 ```
 
+## Run it on ECS, with the audit head in S3 Object Lock
+
+**The audit head export.** The hash chain shows that records were not edited or reordered, but someone who can write the log can replace it with a new chain that verifies on its own. With `ACB_AUDIT_EXPORT_BUCKET` set, the broker writes a small checkpoint to S3 each time the head has changed (checked every `ACB_AUDIT_EXPORT_INTERVAL` seconds, default 60):
+
+```json
+{"server_id": "acb-prod", "head": "9c1f…", "records": 412, "head_ts": 1796943600.118, "ts": 1796943655.402}
+```
+
+It means "record 412 of the chain had hash `9c1f…`". There is one object per head, written with `If-None-Match: *` so a second instance or a restart adds no second copy, and keys sort by time (`audit-head/20261210T120000.118Z-000000000412-<head>.json`). An S3 failure is logged and retried on the next tick; it never stops the service. `/healthz` reports `audit_export.last_export_ts`, `last_head`, `last_records` and `last_error`.
+
+| Variable | Meaning |
+|---|---|
+| `ACB_AUDIT_EXPORT_BUCKET` | Turns the export on. The bucket must have Object Lock enabled. |
+| `ACB_AUDIT_EXPORT_PREFIX` | Key prefix, default `audit-head/` |
+| `ACB_AUDIT_EXPORT_INTERVAL` | Seconds between checks, default `60` |
+| `ACB_AUDIT_EXPORT_LOCK_MODE`, `ACB_AUDIT_EXPORT_RETENTION_DAYS` | Set retention on each object (`GOVERNANCE` or `COMPLIANCE`, and days). Leave both unset to use the bucket's default retention. |
+
+```bash
+python -m acb.cli export-audit-head data/audit.jsonl --to s3://my-audit-bucket/audit-head --server-id acb-prod   # one-off
+python -m acb.cli verify-audit data/audit.jsonl --against s3://my-audit-bucket/audit-head                        # exit 1 on any mismatch
+python -m acb.cli verify-audit --database-url postgresql://... --against s3://my-audit-bucket/audit-head         # the PostgreSQL chain
+```
+
+`verify-audit --against` checks the chain, then checks every version of every checkpoint against it, and names the first checkpoint that does not match. `tests/test_audit_export.py` is written as attacks: the whole chain rewritten after an export, the log truncated below a checkpoint or deleted, a record edited before a checkpoint, a clean log swapped in, and a forged second version written over a checkpoint's key. Each one exits 1. Having no checkpoints at all is also a failure.
+
+What Object Lock gives, exactly:
+
+- **`COMPLIANCE`**: nobody, including the account root user, can delete the object version or shorten its retention until it expires. Use this in production. It also means the bucket cannot be emptied or deleted until then.
+- **`GOVERNANCE`**: a principal with `s3:BypassGovernanceRetention` can delete the version or shorten its retention by asking for the bypass explicitly. Everyone else cannot. The demo template defaults to `GOVERNANCE` for 1 day so that the stack can be torn down.
+
+The broker needs `s3:PutObject` on the prefix and nothing else when the bucket has a default retention (`s3:PutObjectRetention` only if it sets retention itself). It never needs delete or bypass, and the ECS template denies both explicitly. Verifying needs `s3:ListBucketVersions` and `s3:GetObjectVersion`; run it as an operator, not as the broker.
+
+Limits of the export: records written after the last checkpoint (up to one interval) are not anchored yet, and `verify-audit` says how many. A broker that is stopped from exporting anchors nothing, so alert on `last_error` and on a stale `last_export_ts`. Someone holding the broker's `PutObject` can add junk checkpoints; that makes verification fail loudly, it cannot make a rewritten chain pass.
+
+**The container.** The image runs as uid 10001 with a read-only root filesystem; `/data` is the only writable path. Nothing secret is in the image. The policy and signing key come from files (`ACB_POLICY`, `ACB_SIGNING_KEY`) or, because ECS injects secrets as environment variables, from the text itself (`ACB_POLICY_YAML`, `ACB_SIGNING_KEY_PEM`). Setting both forms of one setting is refused.
+
+```bash
+docker build -t acb .
+docker run --read-only --cap-drop ALL -p 127.0.0.1:8000:8000 \
+  -e ACB_POLICY_YAML="$(cat policy.yaml)" -e ACB_SIGNING_KEY_PEM="$(cat signing.pem)" acb
+scripts/docker_smoke.sh     # builds, runs it read-only, requests and introspects one grant, checks the uid
+```
+
+**ECS Fargate.** `infra/ecs.yaml` is one stack for a short live test: a VPC with two public subnets and no NAT gateway, an ALB that accepts only `AllowedCidr`, one ARM64 task (0.25 vCPU, 0.5 GB) whose security group accepts only the ALB, a 7-day log group, and the audit bucket (Object Lock, versioning, public access blocked, TLS only, retained when the stack is deleted). The task role holds the `BrokerPolicy` from `infra/sts-backend.yaml` plus `s3:PutObject` on the checkpoint prefix, and may assume no role except the ceiling role. The execution role can pull one ECR repository and read one SSM parameter and one secret. `sts-backend.yaml` has a new optional parameter, `ExtraBrokerPrincipalArn` (default empty), that adds the task role to the ceiling role's trust policy.
+
+```bash
+scripts/deploy_ecs.sh --profile my-profile --region us-west-2      # AllowedCidr defaults to this machine's address
+ACB_AWS_TESTS=1 pytest tests/test_aws_live.py -k audit_checkpoint -s
+scripts/teardown_ecs.sh --profile my-profile --region us-west-2
+```
+
+`deploy_ecs.sh` creates the ECR repository if needed, builds and pushes the image, creates the Ed25519 signing key directly in Secrets Manager (`python -m acb.cli gen-signing-key-secret`: generated in memory, never written to disk or printed, never replaced if it exists), stores the policy in SSM, deploys the stack, and updates the `acb-sts` stack so the ceiling role trusts the task role. Without `--policy FILE` it writes a small demo policy in which the identity running the script is the only agent and signs in with IAM. `teardown_ecs.sh` puts the trust policy back, deletes the stack, empties the audit bucket with governance bypass and deletes it, then deletes the secret, the parameter and the repository. It cannot remove `COMPLIANCE`-mode objects before they expire; it says so and leaves the bucket.
+
+Estimated cost while the stack exists, from us-west-2 list prices and not measured: about $0.05 an hour ($1.15 a day). That is the ALB at about $0.0225, three public IPv4 addresses at $0.005 each, the task at about $0.01, and the secret at $0.40 a month. Traffic, logs, storage and ECR are small at test volumes.
+
+Not done, or not verified:
+
+- **Not deployed yet.** The templates pass `cfn-lint`, the image was built and exercised in local Docker, and the scripts were run end to end against stub `aws` and `docker` binaries (`tests/test_deploy_scripts.py`). Nothing has been created in AWS from this branch, so the stack, the scripts against real services, and the live Object Lock test are unproven until someone runs them.
+- **State does not survive the task.** Grants (SQLite) and the audit log (JSONL) are in the task's ephemeral storage. A replaced task starts a new chain, and `verify-audit` will then report a mismatch against the old task's checkpoints, which is accurate but not useful. There is also no way to copy the log out of a running task (ECS Exec is off). For anything real, run PostgreSQL and set `ACB_DATABASE_URL`; the template does not create a database or pass that variable.
+- **Plain HTTP unless you pass `--certificate-arn`.** Credentials the broker returns cross the internet unencrypted between `AllowedCidr` and the ALB. The template refuses `0.0.0.0/0` without a certificate, but a narrow CIDR is not encryption. With a certificate you also need a DNS name that matches it; the template creates no DNS record.
+- **One task, no autoscaling, no WAF, no alarms**, and nothing watches `audit_export.last_error`.
+- **The image is not pinned by digest at build time** (`python:3.13-slim` is a moving tag) and is not signed. The deploy script does pin the pushed image by digest in the task definition.
+- **`s3:PutObjectRetention` on explicit lock modes** and the behaviour of `If-None-Match` on a versioned, locked bucket follow the AWS documentation; the live test exercises the bucket-default path only.
+
 ## Policy
 
 See [`policy.example.yaml`](policy.example.yaml). Default deny. Only key hashes are stored. `python -m acb.cli check-policy` validates a policy and warns about prefixes like `reports*` that also match `reports-archive/`.
