@@ -4,8 +4,9 @@ Agents authenticate with one of:
   X-Agent-AWS-Auth: <signed sts:GetCallerIdentity>   (IAM role / user; no secret leaves the agent)
   Authorization: Bearer <OIDC token>                  (workload identity)
   X-Agent-Key: <api key>                              (local development)
-Approvers authenticate with X-Approver-Key. Agent and approver identities are
-disjoint, so no credential can both ask and approve.
+Approvers authenticate with X-Approver-Key, or decide through a signed, single-use
+approval link (approvals.py). Agent and approver identities are disjoint, so no
+credential can both ask and approve.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .approvals import install as install_approval_links
 from .audit import AuditLog, PostgresAuditLog
 from .auth import AuthError, AwsIamVerifier, OidcVerifier
 from .backends.jwt_backend import JwtBackend
@@ -60,6 +62,8 @@ def create_app(
     oidc_verifier: OidcVerifier | None = None,
     confirm_revocations: bool = True,
     run_async=None,
+    outbound_http=None,
+    environ=None,
 ) -> FastAPI:
     app = FastAPI(title="Agent Credential Broker", version=__version__)
     for w in policy.warnings:
@@ -181,6 +185,8 @@ def create_app(
         g = store.create(who, str(scope), d.backend, d.ttl, body.justification, state, approval_window)
         audit.write("grant.requested", grant=g.id, decision=d.decision, ttl=d.ttl, backend=d.backend, **common)
         if state == "pending":
+            if links:
+                links.announce(g)  # never raises; the link goes to the approvers' channel, never to the agent
             nxt = "wait for approval, then POST /v1/grants/{id}/credentials"
             return JSONResponse(status_code=202, content={"grant": view(g), "next": nxt})
         return mint(g)
@@ -256,32 +262,39 @@ def create_app(
         now = clock()
         return {"pending": [view(g) for g in store.pending() if g.approve_by and g.approve_by > now]}
 
-    @app.post("/v1/approvals/{grant_id}/approve")
-    def approve(grant_id: str, body: DecisionBody | None = None, who: str = Depends(approver)):
+    def decide(grant_id: str, verdict: str, who: str, note: str = "", **how) -> dict:
+        """The one place a pending grant is approved or denied. ``how`` adds fields to the audit record
+        (approval links say which link and channel); the API-key endpoints pass nothing."""
         g = store.get(grant_id)
         if not g:
             raise HTTPException(404, "no such grant")
+        if verdict == "deny":
+            if not store.transition(g.id, "pending", "denied", decided_by=who):
+                raise HTTPException(409, f"grant is {g.state}, not pending")
+            audit.write("grant.denied_by_human", grant=g.id, agent=g.agent, scope=g.scope, by=who, note=note, **how)
+            return view(store.get(g.id))
         if g.state != "pending":
             raise HTTPException(409, f"grant is {g.state}, not pending")
         if g.approve_by is not None and clock() > g.approve_by:
             store.transition(g.id, "pending", "denied", decided_by="expired")
-            audit.write("grant.approval_expired", grant=g.id, agent=g.agent, by=who)
+            audit.write("grant.approval_expired", grant=g.id, agent=g.agent, by=who, **how)
             raise HTTPException(410, "approval window closed; the agent must ask again")
         if not store.transition(g.id, "pending", "approved", decided_by=who):
             raise HTTPException(409, "grant changed state; retry")
-        audit.write("grant.approved", grant=g.id, agent=g.agent, scope=g.scope, by=who, note=body.note if body else "")
+        audit.write("grant.approved", grant=g.id, agent=g.agent, scope=g.scope, by=who, note=note, **how)
         return view(store.get(g.id))
+
+    links = install_approval_links(
+        app, policy, store, audit, jwt_backend, decide, clock, run_async, outbound_http, environ
+    )
+
+    @app.post("/v1/approvals/{grant_id}/approve")
+    def approve(grant_id: str, body: DecisionBody | None = None, who: str = Depends(approver)):
+        return decide(grant_id, "approve", who, body.note if body else "")
 
     @app.post("/v1/approvals/{grant_id}/deny")
     def deny(grant_id: str, body: DecisionBody | None = None, who: str = Depends(approver)):
-        g = store.get(grant_id)
-        if not g:
-            raise HTTPException(404, "no such grant")
-        if not store.transition(g.id, "pending", "denied", decided_by=who):
-            raise HTTPException(409, f"grant is {g.state}, not pending")
-        note = body.note if body else ""
-        audit.write("grant.denied_by_human", grant=g.id, agent=g.agent, scope=g.scope, by=who, note=note)
-        return view(store.get(g.id))
+        return decide(grant_id, "deny", who, body.note if body else "")
 
     @app.post("/v1/approvals/{grant_id}/revoke")
     def revoke_by_approver(grant_id: str, who: str = Depends(approver)):

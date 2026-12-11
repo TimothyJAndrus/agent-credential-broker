@@ -101,6 +101,18 @@ class _Base:
         )
 
 
+@dataclass
+class _Result:
+    rows: list
+    rowcount: int
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+
 class SqliteStore(_Base):
     def __init__(self, path: str = ":memory:", clock=time.time):
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
@@ -110,8 +122,11 @@ class SqliteStore(_Base):
         self._lock = threading.Lock()
 
     def _q(self, sql, args=()):
+        # Rows are fetched while the lock is held. The connection is shared between request threads,
+        # and a cursor read after another thread's statement has run can come back empty.
         with self._lock:
-            return self.db.execute(sql, args)
+            cur = self.db.execute(sql, args)
+            return _Result(cur.fetchall(), cur.rowcount)
 
     def create(self, agent, scope, backend, ttl, justification, state, approve_window) -> Grant:
         g = self._new(agent, scope, backend, ttl, justification, state, approve_window)

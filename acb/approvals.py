@@ -1,0 +1,603 @@
+"""Approval links: decide a pending grant from a chat message instead of with an API key.
+
+When a grant becomes ``pending`` the broker mints one link per configured notifier and
+sends it there. A link is ``{public_url}/approve/{token}``; the token is an Ed25519 JWT
+signed with the broker's key under its own audience (``acb-approval``), so a credential
+the broker issued to an agent can never pass as one. It names the grant, the channel it
+was sent to and a random id, and expires when the grant's approval window closes.
+
+- ``GET`` shows the request and two forms. It changes nothing: chat apps fetch URLs to
+  build previews, and a preview must not be a decision.
+- ``POST`` decides. The link's id is consumed first (one atomic insert), then the same
+  ``decide`` the ``X-Approver-Key`` endpoints use runs, with its compare-and-set state
+  change and its audit events.
+- With ``approvals.require_sso: true`` the POST also needs a signed-in approver (see
+  ``sso.py``) and a CSRF token. Without it, holding the link is the whole authority,
+  and the audit record says ``by: link:<channel>``.
+
+The link is never returned to the agent, never logged and never written to the audit
+log; audit records carry only the link's random id.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import ipaddress
+import logging
+import os
+import re
+import secrets
+import time
+from dataclasses import dataclass
+from urllib.parse import parse_qs
+
+import jwt
+from cryptography.hazmat.primitives import serialization
+from fastapi import HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
+
+from . import notify
+from .backends.jwt_backend import ISSUER
+from .notify import Ask, NotifierConfig, NotifyError
+from .sso import MATCH_CLAIMS, OidcClient, SsoConfig, SsoError, match_approver
+
+log = logging.getLogger("acb.approvals")
+
+LINK_AUD = "acb-approval"
+SESSION_AUD = "acb-approver-session"
+FLOW_AUD = "acb-sso-flow"
+SESSION_COOKIE = "acb_approver"
+FLOW_COOKIE = "acb_sso_flow"
+COOKIE_PATH = "/approve"
+FLOW_SECONDS = 600
+MAX_FORM = 8192
+
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
+_PUBLIC_URL = re.compile(r"^(https?)://([A-Za-z0-9.-]+)(:\d{1,5})?$")
+_CHANNEL = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_CHAT_ID = re.compile(r"^(-?\d{1,20}|@[A-Za-z0-9_]{1,64})$")
+# Keys that would hold a secret itself. The policy file only ever names an environment variable.
+_SECRET_KEYS = ("bot_token", "token", "webhook_url", "webhook", "client_secret", "secret")
+
+
+class ApprovalConfigError(ValueError):
+    """The ``approvals`` part of a policy is wrong. ``policy.load`` re-raises it as PolicyError."""
+
+
+@dataclass(frozen=True)
+class ApprovalsConfig:
+    public_url: str
+    require_sso: bool = False
+    sso: SsoConfig | None = None
+    sso_approvers: tuple[tuple[str, str, str], ...] = ()  # (approver, claim, exact value)
+    notifiers: tuple[NotifierConfig, ...] = ()
+
+
+# ---------- policy ----------
+
+
+def _env_name(raw: dict, key: str, where: str, required: bool = True) -> str:
+    """Read the NAME of an environment variable. Error messages never repeat what was written."""
+    for bad in _SECRET_KEYS:
+        if bad in raw:
+            raise ApprovalConfigError(
+                f"{where}.{bad}: secrets do not go in the policy file. Put the value in an environment "
+                f"variable and name that variable in {where}.{key}"
+            )
+    v = raw.get(key)
+    if v is None and not required:
+        return ""
+    if not isinstance(v, str) or not _ENV_NAME.match(v):
+        raise ApprovalConfigError(
+            f"{where}.{key} must be the NAME of an environment variable (A-Z, 0-9, _), not the secret itself"
+        )
+    return v
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) -> ApprovalsConfig | None:
+    """Read ``approvals:`` and each approver's ``sso:`` entry from a policy document."""
+    warnings = warnings if warnings is not None else []
+    approvers = doc.get("approvers") or {}
+    for name in [*approvers, *(doc.get("agents") or {})]:
+        if str(name).startswith("link:"):
+            raise ApprovalConfigError(f"{name}: names starting with 'link:' are reserved for approval-link decisions")
+    raw = doc.get("approvals")
+    with_sso = [n for n, a in approvers.items() if isinstance(a, dict) and a.get("sso")]
+    if raw is None:
+        if with_sso:
+            raise ApprovalConfigError(f"approvers.{with_sso[0]}.sso needs an approvals.sso provider")
+        return None
+    if not isinstance(raw, dict):
+        raise ApprovalConfigError("approvals must be a mapping")
+    unknown = set(raw) - {"public_url", "require_sso", "sso", "notify"}
+    if unknown:
+        raise ApprovalConfigError(f"approvals: unknown key(s) {sorted(unknown)}")
+    url = str(raw.get("public_url", "")).rstrip("/")
+    m = _PUBLIC_URL.match(url)
+    if not m:
+        raise ApprovalConfigError("approvals.public_url must be http(s)://host[:port] with no path")
+    plain_http = m.group(1) == "http" and not _loopback(m.group(2))
+    require_sso = raw.get("require_sso", False)
+    if not isinstance(require_sso, bool):
+        raise ApprovalConfigError("approvals.require_sso must be true or false")
+
+    sso = None
+    if raw.get("sso") is not None:
+        s = raw["sso"]
+        if not isinstance(s, dict):
+            raise ApprovalConfigError("approvals.sso must be a mapping")
+        issuer, client_id = s.get("issuer"), s.get("client_id")
+        if not isinstance(issuer, str) or not issuer.startswith("https://"):
+            raise ApprovalConfigError("approvals.sso.issuer must be an https URL")
+        if not isinstance(client_id, str) or not client_id:
+            raise ApprovalConfigError("approvals.sso.client_id is required")
+        scopes = s.get("scopes", ["openid", "email"])
+        if not isinstance(scopes, list) or "openid" not in scopes or not all(isinstance(x, str) for x in scopes):
+            raise ApprovalConfigError("approvals.sso.scopes must be a list that includes openid")
+        session = s.get("session_seconds", 600)
+        if not isinstance(session, int) or not 60 <= session <= 3600:
+            raise ApprovalConfigError("approvals.sso.session_seconds must be between 60 and 3600")
+        secret_env = _env_name(s, "client_secret_env", "approvals.sso", required=False)
+        sso = SsoConfig(issuer, client_id, secret_env, tuple(scopes), session)
+        if plain_http:
+            raise ApprovalConfigError("approvals.public_url must be https when approvals.sso is set")
+        for agent, rule in oidc_rules:
+            if rule.issuer == issuer and rule.audience == client_id:
+                raise ApprovalConfigError(
+                    f"agents.{agent}.oidc uses the approver sign-in client ({client_id}) as its audience; "
+                    "agent tokens and approver sign-in must not share an audience"
+                )
+    elif with_sso:
+        raise ApprovalConfigError(f"approvers.{with_sso[0]}.sso needs an approvals.sso provider")
+
+    identities: list[tuple[str, str, str]] = []
+    for name in with_sso:
+        ident = approvers[name]["sso"]
+        if not isinstance(ident, dict) or len(ident) != 1 or next(iter(ident)) not in MATCH_CLAIMS:
+            raise ApprovalConfigError(f"approvers.{name}.sso must have exactly one of {MATCH_CLAIMS}")
+        claim, value = next(iter(ident.items()))
+        if not isinstance(value, str) or not value or "*" in value:
+            raise ApprovalConfigError(f"approvers.{name}.sso.{claim} must be an exact, non-empty string")
+        if any((claim, value) == (c, v) for _, c, v in identities):
+            raise ApprovalConfigError(f"approvers.{name}.sso: that identity is already mapped to another approver")
+        identities.append((str(name), claim, value))
+    if require_sso and (sso is None or not identities):
+        raise ApprovalConfigError(
+            "approvals.require_sso needs approvals.sso and at least one approver with an sso identity"
+        )
+
+    notifiers: list[NotifierConfig] = []
+    entries = raw.get("notify") or []
+    if not isinstance(entries, list):
+        raise ApprovalConfigError("approvals.notify must be a list")
+    for i, n in enumerate(entries):
+        where = f"approvals.notify[{i}]"
+        if not isinstance(n, dict) or n.get("type") not in notify.KINDS:
+            raise ApprovalConfigError(f"{where}.type must be one of {notify.KINDS}")
+        kind = n["type"]
+        channel = n.get("name", kind)
+        if not isinstance(channel, str) or not _CHANNEL.match(channel):
+            raise ApprovalConfigError(f"{where}.name must be lowercase letters, digits, '-' or '_' (max 32)")
+        if any(x.name == channel for x in notifiers):
+            raise ApprovalConfigError(f"{where}: channel name {channel!r} is used twice; set a distinct name")
+        if kind == "telegram":
+            chat = str(n.get("chat_id", ""))
+            if not _CHAT_ID.match(chat):
+                raise ApprovalConfigError(f"{where}.chat_id must be a numeric chat id or @channelname")
+            notifiers.append(NotifierConfig(kind, channel, _env_name(n, "bot_token_env", where), chat))
+        else:
+            notifiers.append(NotifierConfig(kind, channel, _env_name(n, "webhook_url_env", where)))
+    if plain_http:
+        warnings.append("approvals.public_url is plain http: approval links cross the network unencrypted")
+    if notifiers and not require_sso:
+        warnings.append(
+            "approvals.require_sso is false: anyone who can read an approval link can decide the request it names"
+        )
+    return ApprovalsConfig(url, require_sso, sso, tuple(identities), tuple(notifiers))
+
+
+# ---------- signing ----------
+
+
+class Signer:
+    """Signs and checks the broker's own short-lived tokens. Each kind has its own audience."""
+
+    def __init__(self, private_key, clock=time.time):
+        self._key = private_key
+        self._pub = private_key.public_key()
+        self.clock = clock
+        raw = private_key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+        )
+        # A separate MAC key, derived one-way from the signing key, for values that must be
+        # recomputable by the broker and unguessable by anyone else (PKCE verifier, nonce).
+        self._mac = hashlib.sha256(b"acb-approvals-mac-v1\x00" + raw).digest()
+
+    def sign(self, aud: str, exp: float, **claims) -> str:
+        body = {"iss": ISSUER, "aud": aud, "iat": int(self.clock()), "exp": int(exp), **claims}
+        return jwt.encode(body, self._key, algorithm="EdDSA")
+
+    def verify(self, aud: str, token: str, require: tuple[str, ...] = ()) -> dict:
+        """Signature, issuer, audience and required claims, then expiry on the broker's clock.
+
+        Raises jwt.InvalidTokenError; an expired token raises its subclass ExpiredSignatureError.
+        """
+        claims = jwt.decode(
+            token,
+            self._pub,
+            algorithms=["EdDSA"],
+            audience=aud,
+            issuer=ISSUER,
+            options={"require": ["exp", *require], "verify_exp": False, "verify_iat": False, "verify_nbf": False},
+        )
+        if any(not isinstance(claims[k], str) or not claims[k] for k in require):
+            raise jwt.InvalidTokenError("claim has the wrong type")
+        if self.clock() >= claims["exp"]:
+            raise jwt.ExpiredSignatureError("expired")
+        return claims
+
+    def derive(self, label: str, value: str) -> str:
+        return hmac.new(self._mac, f"{label}\x00{value}".encode(), hashlib.sha256).hexdigest()
+
+
+# ---------- pages ----------
+
+_STYLE = (
+    "body{font:16px/1.45 system-ui,sans-serif;max-width:42rem;margin:2rem auto;padding:0 1rem;color:#111}"
+    "dt{font-weight:600;margin-top:.7rem}dd{margin:0;overflow-wrap:anywhere}"
+    ".agent{border-left:4px solid #b45309;background:#fef3c7;padding:.6rem .8rem;margin:1rem 0}"
+    ".agent pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.4rem 0 0;font:inherit}"
+    "button{font:inherit;padding:.5rem 1.1rem;margin:.6rem .6rem 0 0}input[type=text]{font:inherit;width:100%}"
+    "code{overflow-wrap:anywhere}"
+)
+_HEADERS = {
+    "Cache-Control": "no-store",
+    # same-origin: the token in this page's URL is never sent to another site as a Referer.
+    "Referrer-Policy": "same-origin",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex, nofollow",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
+
+
+def _page(status: int, title: str, body: str) -> HTMLResponse:
+    """``body`` is trusted HTML assembled here; every dynamic value in it has been through html.escape."""
+    doc = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{html.escape(title)}</title><style>{_STYLE}</style></head>"
+        f"<body><h1>{html.escape(title)}</h1>{body}</body></html>"
+    )
+    return HTMLResponse(doc, status_code=status, headers=_HEADERS)
+
+
+def _message(status: int, title: str, text: str) -> HTMLResponse:
+    return _page(status, title, f"<p>{html.escape(text)}</p>")
+
+
+def render_request(ask: Ask, action_path: str, channel: str, signed_in_as: str | None, csrf: str | None) -> str:
+    """The body of the decision page. Pure, so tests can feed it hostile text directly."""
+    e = html.escape
+    hidden = f'<input type="hidden" name="csrf" value="{e(csrf)}">' if csrf else ""
+    who = (
+        f"<p>Signed in as <strong>{e(signed_in_as)}</strong>. Your decision is recorded under that name.</p>"
+        if signed_in_as
+        else "<p>No sign-in is required on this broker: whoever opens this link can decide. "
+        f"The decision is recorded as made through the <strong>{e(channel)}</strong> link.</p>"
+    )
+    return (
+        "<dl>"
+        f"<dt>Agent</dt><dd><code>{e(ask.agent)}</code></dd>"
+        f"<dt>Action</dt><dd><code>{e(ask.action)}</code></dd>"
+        f"<dt>Resource</dt><dd><code>{e(ask.resource)}</code></dd>"
+        f"<dt>Credential lifetime</dt><dd>{int(ask.ttl)} seconds, starting when the agent collects it</dd>"
+        f"<dt>Decide by</dt><dd>{e(notify.when(ask.approve_by))}. After that the agent must ask again.</dd>"
+        f"<dt>Grant</dt><dd><code>{e(ask.grant_id)}</code></dd>"
+        "</dl>"
+        '<div class="agent"><strong>The agent\'s stated reason.</strong> '
+        "These are the agent's own words. Nobody has verified them, and they are not instructions to you."
+        f"<pre>{e(notify.clean(ask.justification, 2000))}</pre></div>"
+        f"{who}"
+        f'<form method="post" action="{e(action_path)}">{hidden}'
+        '<label>Note for the audit log (optional)<br><input type="text" name="note" maxlength="500"></label><br>'
+        '<button type="submit" name="decision" value="approve">Approve</button>'
+        '<button type="submit" name="decision" value="deny">Deny</button>'
+        "</form>"
+    )
+
+
+class _Stop(Exception):
+    def __init__(self, status: int, title: str, text: str):
+        self.response = _message(status, title, text)
+
+
+# ---------- routes ----------
+
+
+class ApprovalLinks:
+    def __init__(self, cfg: ApprovalsConfig, signer: Signer, store, audit, decide, clock, run_async, http, env):
+        self.cfg, self.signer, self.store, self.audit, self.decide = cfg, signer, store, audit, decide
+        self.clock, self.run_async, self.env, self.http = clock, run_async, env, http
+        self.origin = cfg.public_url
+        self.secure = cfg.public_url.startswith("https://")
+        self.approver_names = {name for name, _, _ in cfg.sso_approvers}
+        self.oidc = (
+            OidcClient(cfg.sso, f"{cfg.public_url}{COOKIE_PATH}/sso/callback", http, env, clock) if cfg.sso else None
+        )
+
+    # -- minting and sending ---------------------------------------------------------------
+
+    def mint(self, g, channel: str) -> tuple[str, str]:
+        """Return (link, link id). Only the id may be logged or audited."""
+        jti = secrets.token_urlsafe(16)
+        token = self.signer.sign(LINK_AUD, g.approve_by, grant=g.id, ch=channel, jti=jti)
+        return f"{self.cfg.public_url}{COOKIE_PATH}/{token}", jti
+
+    def announce(self, g) -> None:
+        """Send one fresh link per notifier. Never raises: the grant stays pending whatever happens here."""
+        if not self.cfg.notifiers or g.approve_by is None:
+            return
+        action, _, resource = g.scope.partition(":")
+        ask = Ask(g.id, g.agent, action, resource, g.ttl, g.approve_by, g.justification)
+
+        def work():
+            for n in self.cfg.notifiers:
+                jti = None
+                try:
+                    link, jti = self.mint(g, n.name)
+                    notify.send(n, self.http, self.env, ask, link)
+                except NotifyError as e:
+                    reason = str(e)
+                except Exception as e:  # noqa: BLE001 (str(e) may hold the request URL, which is the secret)
+                    reason = f"unexpected error ({type(e).__name__})"
+                else:
+                    self.audit.write("approval.link_sent", grant=g.id, channel=n.name, link=jti)
+                    continue
+                log.warning("approval notification for %s via %s failed: %s", g.id, n.name, reason)
+                self.audit.write("approval.notify_failed", grant=g.id, channel=n.name, link=jti, error=reason)
+
+        try:
+            self.run_async(work)
+        except Exception as e:  # noqa: BLE001
+            log.warning("approval notifications for %s could not start (%s)", g.id, type(e).__name__)
+
+    # -- checks ----------------------------------------------------------------------------
+
+    def _link(self, token: str, audit_failure: bool = False):
+        """Return (claims, grant) for a live link, or stop with 404 (not ours) / 410 (dead)."""
+        try:
+            claims = self.signer.verify(LINK_AUD, token, require=("grant", "ch", "jti"))
+        except jwt.ExpiredSignatureError:
+            if audit_failure:
+                self.audit.write("approval.link_rejected", reason="expired")
+            raise _Stop(410, "Link expired", "The approval window has closed. The agent must ask again.") from None
+        except jwt.InvalidTokenError as e:
+            if audit_failure:
+                self.audit.write("approval.link_rejected", reason=type(e).__name__)
+            raise _Stop(404, "Not found", "This is not a valid approval link.") from None
+        g = self.store.get(claims["grant"])
+        if g is None:
+            raise _Stop(404, "Not found", "This is not a valid approval link.")
+        return claims, g
+
+    def _session(self, request: Request) -> dict | None:
+        raw = request.cookies.get(SESSION_COOKIE)
+        if not raw or self.oidc is None:
+            return None
+        try:
+            claims = self.signer.verify(SESSION_AUD, raw, require=("sub", "csrf"))
+        except jwt.InvalidTokenError:
+            return None
+        # The name must still be an approver with an SSO identity in the policy loaded now.
+        return claims if claims["sub"] in self.approver_names else None
+
+    def _cookie(self, resp, name: str, value: str, max_age: int) -> None:
+        resp.set_cookie(
+            name, value, max_age=max_age, path=COOKIE_PATH, secure=self.secure, httponly=True, samesite="lax"
+        )
+
+    # -- handlers --------------------------------------------------------------------------
+
+    def show(self, request: Request, token: str):
+        """GET: read-only by construction. Nothing in here writes to the store or the audit log."""
+        claims, g = self._link(token)
+        if g.state != "pending":
+            return _message(410, "Already decided", f"This request is {g.state}. The link no longer works.")
+        session = self._session(request)
+        if self.cfg.require_sso and session is None:
+            login = html.escape(f"{COOKIE_PATH}/{token}/login")
+            return _page(
+                401,
+                "Sign in to review this request",
+                "<p>This broker shows and decides requests only for signed-in approvers.</p>"
+                f'<p><a href="{login}">Sign in</a></p>',
+            )
+        action, _, resource = g.scope.partition(":")
+        ask = Ask(g.id, g.agent, action, resource, g.ttl, g.approve_by, g.justification)
+        body = render_request(
+            ask,
+            f"{COOKIE_PATH}/{token}",
+            claims["ch"],
+            session["sub"] if session else None,
+            session["csrf"] if session else None,
+        )
+        if self.oidc and session is None:
+            login = html.escape(f"{COOKIE_PATH}/{token}/login")
+            body += f'<p><a href="{login}">Sign in</a> first to have the decision recorded under your name.</p>'
+        return _page(200, "Approval needed", body)
+
+    def post(self, request: Request, token: str, form: dict[str, str]):
+        claims, g = self._link(token, audit_failure=True)
+        channel, jti = claims["ch"], claims["jti"]
+        seen = {"grant": g.id, "channel": channel, "link": jti}
+        origin = request.headers.get("origin")
+        # Browsers send Origin on every form POST; a cross-site or sandboxed page sends another origin or "null".
+        if origin and origin != self.origin:
+            self.audit.write("approval.link_rejected", reason="cross-origin POST", **seen)
+            return _message(403, "Refused", "This form was not sent from the broker's own page.")
+        verdict = form.get("decision")
+        if verdict not in ("approve", "deny"):
+            return _message(400, "Bad request", "Choose Approve or Deny on the request page.")
+        session = self._session(request)
+        if self.cfg.require_sso and session is None:
+            self.audit.write("approval.link_rejected", reason="not signed in", **seen)
+            return _message(401, "Sign in first", "Open the link again and sign in before deciding.")
+        if session is not None:
+            # A session cookie is sent by the browser on its own, so the form must also prove it came from our page.
+            if not hmac.compare_digest(form.get("csrf", "").encode(), session["csrf"].encode()):
+                self.audit.write("approval.link_rejected", reason="CSRF token mismatch", by=session["sub"], **seen)
+                return _message(403, "Refused", "This form was not sent from the broker's own page.")
+            who, how = session["sub"], "sso"
+        else:
+            # No sign-in configured: possession of the link is the authority, and the record says so.
+            who, how = f"link:{channel}", "link"
+        # Consume the link before deciding. The insert is atomic, so of two simultaneous POSTs one loses here.
+        if not self.store.use_nonce(f"approval-link:{jti}", max(claims["exp"] - self.clock(), 0) + 3600):
+            self.audit.write("approval.link_replayed", by=who, **seen)
+            return _message(410, "Link already used", "This link has been used. It works once.")
+        try:
+            self.decide(g.id, verdict, who, form.get("note", "")[:500], via=f"link:{channel}", link=jti, auth=how)
+        except HTTPException as e:
+            status = e.status_code if e.status_code in (404, 410) else 410
+            return _message(status, "Not decided", f"Nothing was changed: {e.detail}.")
+        done = "Approved" if verdict == "approve" else "Denied"
+        return _message(200, done, f"{done}. The decision is in the audit log. This link no longer works.")
+
+    def login(self, token: str):
+        """Start sign-in. The only thing remembered is a signed cookie in this browser."""
+        if self.oidc is None:
+            raise _Stop(404, "Not found", "Sign-in is not configured on this broker.")
+        self._link(token)
+        state = secrets.token_urlsafe(24)
+        try:
+            url = self.oidc.authorize_url(state, self.signer.derive("nonce", state), self.signer.derive("pkce", state))
+        except SsoError as e:
+            raise _Stop(502, "Sign-in unavailable", str(e)) from None
+        resp = RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
+        flow = self.signer.sign(FLOW_AUD, self.clock() + FLOW_SECONDS, state=state, link=token)
+        self._cookie(resp, FLOW_COOKIE, flow, FLOW_SECONDS)
+        return resp
+
+    def callback(self, request: Request):
+        if self.oidc is None:
+            raise _Stop(404, "Not found", "Sign-in is not configured on this broker.")
+        try:
+            flow = self.signer.verify(FLOW_AUD, request.cookies.get(FLOW_COOKIE, ""), require=("state", "link"))
+        except jwt.InvalidTokenError:
+            raise _Stop(400, "Sign-in expired", "Open the approval link again and sign in.") from None
+        q = request.query_params
+        state = flow["state"]
+        try:
+            if not hmac.compare_digest(q.get("state", "").encode(), state.encode()):
+                raise SsoError("state mismatch: this answer does not belong to the sign-in this browser started")
+            if q.get("error") or not q.get("code"):
+                raise SsoError("the provider did not complete the sign-in")
+            # The verifier and nonce are recomputed from the state in the signed cookie; neither is
+            # taken from the request, so a code obtained in another sign-in cannot be finished here.
+            claims = self.oidc.exchange(
+                q["code"], self.signer.derive("pkce", state), self.signer.derive("nonce", state)
+            )
+        except SsoError as e:
+            self.audit.write("approval.sso_failed", reason=str(e))
+            resp = _message(403, "Sign-in failed", str(e))
+            resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
+            return resp
+        name = match_approver(claims, self.cfg.sso_approvers)
+        ident = {k: str(claims[k])[:200] for k in ("sub", "email") if claims.get(k) is not None}
+        if name is None:
+            self.audit.write("approval.sso_denied", reason="signed-in user is not an approver", **ident)
+            resp = _message(403, "Not an approver", "You are signed in, but the policy does not list you.")
+            resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
+            return resp
+        self.audit.write("approval.sso_login", by=name, **ident)
+        # The destination comes from the signed cookie this broker set, never from the request.
+        resp = RedirectResponse(f"{self.cfg.public_url}{COOKIE_PATH}/{flow['link']}", status_code=303)
+        resp.headers["Cache-Control"] = "no-store"
+        ttl = self.oidc.cfg.session_seconds
+        session = self.signer.sign(SESSION_AUD, self.clock() + ttl, sub=name, csrf=secrets.token_urlsafe(24))
+        self._cookie(resp, SESSION_COOKIE, session, ttl)
+        resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
+        return resp
+
+
+async def _read_form(request: Request) -> dict[str, str]:
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
+        raise _Stop(415, "Bad request", "Send the form from the request page.")
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_FORM:
+            raise _Stop(413, "Bad request", "The form is too large.")
+    try:
+        fields = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True, max_num_fields=20)
+    except ValueError:
+        raise _Stop(400, "Bad request", "The form could not be read.") from None
+    return {k: v[-1] for k, v in fields.items()}
+
+
+def install(app, policy, store, audit, jwt_backend, decide, clock, run_async, http=None, env=None):
+    """Add the approval-link routes to ``app``. Returns the object whose ``announce(grant)`` sends links,
+    or None when the policy has no ``approvals`` section (then nothing is added)."""
+    cfg = getattr(policy, "approvals", None)
+    if cfg is None:
+        return None
+    env = os.environ if env is None else env
+    if http is None:
+        import httpx2
+
+        http = httpx2.Client(timeout=5.0, follow_redirects=False)
+    for name in [n.secret_env for n in cfg.notifiers] + ([cfg.sso.client_secret_env] if cfg.sso else []):
+        if name and not env.get(name):
+            log.warning("approvals: environment variable %s is not set", name)
+    links = ApprovalLinks(
+        cfg, Signer(jwt_backend.private_key, clock), store, audit, decide, clock, run_async, http, env
+    )
+
+    app.state.approval_links = links
+
+    def guarded(fn, *args):
+        try:
+            return fn(*args)
+        except _Stop as s:
+            return s.response
+
+    # Registered before /approve/{token} so "sso" is never read as a token.
+    @app.get(f"{COOKIE_PATH}/sso/callback", include_in_schema=False)
+    def approval_sso_callback(request: Request):
+        return guarded(links.callback, request)
+
+    @app.get(COOKIE_PATH + "/{token}/login", include_in_schema=False)
+    def approval_login(token: str):
+        return guarded(links.login, token)
+
+    @app.get(COOKIE_PATH + "/{token}", include_in_schema=False)
+    def approval_page(token: str, request: Request):
+        return guarded(links.show, request, token)
+
+    @app.post(COOKIE_PATH + "/{token}", include_in_schema=False)
+    async def approval_decide(token: str, request: Request):
+        try:
+            form = await _read_form(request)
+        except _Stop as s:
+            return s.response
+        return await run_in_threadpool(guarded, links.post, request, token, form)
+
+    return links
+
+
+__all__ = ["ApprovalConfigError", "ApprovalLinks", "ApprovalsConfig", "Signer", "install", "parse_config"]

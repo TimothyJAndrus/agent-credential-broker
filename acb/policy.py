@@ -20,6 +20,7 @@ from pathlib import Path
 
 import yaml
 
+from .approvals import ApprovalConfigError, ApprovalsConfig, parse_config
 from .auth import OidcRule
 from .scope import Scope, ScopeError, parse
 
@@ -59,6 +60,7 @@ class Policy:
     aws_principals: dict[str, str] = field(default_factory=dict)  # normalized IAM ARN -> agent
     oidc_rules: list[tuple[str, OidcRule]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    approvals: ApprovalsConfig | None = None  # approval links, notifiers and approver SSO (approvals.py)
 
     def authenticate(self, api_key: str, kind: str) -> str | None:
         """Return the principal name for a presented API key, or None."""
@@ -127,7 +129,8 @@ def load(path: str | Path) -> Policy:
         server_id=str(doc.get("server_id", "agent-credential-broker")),
     )
     for name, raw in (doc.get("approvers") or {}).items():
-        policy.approvers[name] = _principal(name, raw, "approver")
+        # An approver who signs in through SSO needs no API key.
+        policy.approvers[name] = _principal(name, raw, "approver", required=not (raw or {}).get("sso"))
     for name, raw in (doc.get("agents") or {}).items():
         if name in policy.approvers:
             raise PolicyError(f"{name} cannot be both an agent and an approver")
@@ -180,4 +183,8 @@ def load(path: str | Path) -> Policy:
                 policy.warnings.append(f"{where}: {scope.resource} also matches siblings such as {hint}")
             rules.append(Rule(scope, decision, ttl, backend))
         policy.agents[name] = rules
+    try:
+        policy.approvals = parse_config(doc, policy.oidc_rules, policy.warnings)
+    except ApprovalConfigError as e:
+        raise PolicyError(str(e)) from e
     return policy
