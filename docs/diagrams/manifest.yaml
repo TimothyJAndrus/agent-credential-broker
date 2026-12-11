@@ -19,7 +19,7 @@ diagrams:
       - acb/sso.py
       - acb/audit_export.py
       - acb/backends/sts_backend.py
-    verified_commit: "e20e0cf11432"
+    verified_commit: "bd540c5fdd24"
 
   - slug: architecture-broker
     type: architecture
@@ -34,7 +34,7 @@ diagrams:
       - acb/audit_export.py
       - acb/approvals.py
       - acb/backends/*.py
-    verified_commit: "e20e0cf11432"
+    verified_commit: "bd540c5fdd24"
 
   - slug: sequence-grant
     type: sequence
@@ -44,7 +44,7 @@ diagrams:
       - acb/app.py
       - acb/policy.py
       - acb/backends/sts_backend.py
-    verified_commit: "e20e0cf11432"
+    verified_commit: "bd540c5fdd24"
 
   - slug: sequence-approval
     type: sequence
@@ -55,7 +55,7 @@ diagrams:
       - acb/approvals.py
       - acb/notify.py
       - acb/sso.py
-    verified_commit: "e20e0cf11432"
+    verified_commit: "bd540c5fdd24"
 
   - slug: state-grant
     type: state-machine
@@ -64,7 +64,7 @@ diagrams:
     sources:
       - acb/store.py
       - acb/app.py
-    verified_commit: "e20e0cf11432"
+    verified_commit: "bd540c5fdd24"
 
   - slug: deployment
     type: deployment
@@ -74,4 +74,4 @@ diagrams:
       - infra/ecs.yaml
       - infra/sts-backend.yaml
       - Dockerfile
-    verified_commit: "e20e0cf11432"
+    verified_commit: "bd540c5fdd24"
