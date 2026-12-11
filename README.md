@@ -293,7 +293,7 @@ Not done, or not verified:
 
 ![Architecture: an agent, directly or through the MCP server, asks the broker; the broker reaches AWS STS and IAM, the S3 audit bucket, a chat channel and an identity provider; a human approver decides](docs/diagrams/architecture.png)
 
-More in [`docs/diagrams`](docs/diagrams/README.md): [inside the broker](docs/diagrams/architecture-broker.html), [grant, use, revoke](docs/diagrams/sequence-grant.html), [a request that needs a human](docs/diagrams/sequence-approval.html), [the grant lifecycle](docs/diagrams/state-grant.html) and [the ECS deployment](docs/diagrams/deployment.html). They are self-contained HTML files; open them in a browser.
+More in [`docs/diagrams`](docs/diagrams/README.md): [inside the broker](docs/diagrams/architecture-broker.png), [grant, use, revoke](docs/diagrams/sequence-grant.png), [a request that needs a human](docs/diagrams/sequence-approval.png), [the grant lifecycle](docs/diagrams/state-grant.png) and [the ECS deployment](docs/diagrams/deployment.png).
 
 ## Policy
 
@@ -327,16 +327,22 @@ What's still open:
 - **Revocation latency is a property of IAM.** If seconds matter, keep TTLs at the 900 s minimum and use the JWT backend, where revocation is immediate, for your own services. DynamoDB is the slow one: a revoked session kept working for about 5 minutes.
 - **The canary only probes S3.** It does not confirm that a DynamoDB, Secrets Manager or Bedrock session is dead; the audit record says so.
 - **DynamoDB grants cover string partition keys on the table itself.** No indexes, no numeric keys, no per-attribute limits.
-- **The audit chain proves order and integrity, not that nothing was withheld.** Export the head hash (`/healthz`) to an append-only store (CloudWatch, S3 Object Lock) to close that.
+- **The audit head export anchors the chain; it does not store it.** Checkpoints in S3 Object Lock show that a chain was rewritten or cut short after an export. Records written since the last checkpoint (up to one interval) are not anchored, and the log itself still lives with the broker.
+- **On ECS as shipped, state is lost when the task is replaced.** The template runs SQLite and a JSONL audit log in task storage and creates no database; a new task starts a new chain. Give the broker PostgreSQL for anything lasting.
 - **Over HTTP, the MCP server returns credentials in the tool result**, where the model and its transcript can see them. Keeping them out of context needs the local stdio server.
 - **The stdio MCP server signs in with AWS IAM or an API key.** OIDC works only over HTTP, where the caller's bearer token is passed through.
-- **Approvers still use API keys.** Signed, single-use approval links over Slack/Telegram are on the roadmap.
+- **Without `require_sso`, an approval link is a bearer token.** Whoever can read the chat message, an access log or the browser history can decide until the window closes. The token is in the URL path.
+- **Approver sign-in has only been run against a test identity provider.** No real provider (Google, Okta, Entra) has been tried, and there is no group claim, MFA requirement, sign-out or rate limit on `/approve/*`.
+- **`require_sso` governs links only.** An approver who keeps an API key can still use the key endpoints.
 
 ## Roadmap
 
-1. Approvals over Slack/Telegram with signed, single-use links; approver SSO.
-2. Audit head export to S3 Object Lock; container image + ECS deploy.
+The four items this section used to list are done:
 
-Done: more resource types (DynamoDB items, Secrets Manager secrets, Bedrock model invocations) in v0.3; the MCP server in v0.4.
+- v0.3: more resource types (DynamoDB items, Secrets Manager secrets, Bedrock model invocations).
+- v0.4: the MCP server.
+- v0.5: approvals by signed, single-use link over Slack and Telegram, with approver SSO; the audit head export to S3 Object Lock; the container image and the ECS template.
+
+Next, in order: approver sign-in against a real identity provider; PostgreSQL in the ECS template so state outlives a task; Slack and Telegram buttons in place of links.
 
 MIT licensed.

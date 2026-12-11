@@ -1,6 +1,6 @@
 [project]
 name = "agent-credential-broker"
-version = "0.4.0"
+version = "0.5.0"
 description = "Short-lived, scoped credentials for AI agents: policy, human approval, tamper-evident audit, JWT and AWS STS backends for S3, DynamoDB, Secrets Manager and Bedrock."
 requires-python = ">=3.12"
 license = "MIT"

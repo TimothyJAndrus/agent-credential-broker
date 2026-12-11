@@ -1,8 +1,8 @@
 # Diagrams
 
 Six diagrams, drawn from the code. Each `.html` file is self-contained and is the source of
-truth: open it in a browser. GitHub shows the markup of an HTML file, not the drawing, so the
-repository README embeds `architecture.png`, which is exported from `architecture.html`.
+truth. GitHub shows the markup of an HTML file, not the drawing, so each one has a `.png`
+exported from it; the pictures are at the end of this page.
 
 | Diagram | Shows |
 |---|---|
@@ -46,11 +46,32 @@ python3 diagram_drift.py . --mark-verified state-grant  # after checking or redr
 is still right, mark it verified; if not, redraw it from the code, re-run the checks of the
 `diagram-design` skill (`self_check.py`, `verify_geometry.py`, then render and look), and mark it.
 
-After changing `architecture.html`, export the README image again at scale 2:
+After changing any `.html` file, export its PNG again at scale 2 and commit both together
+(the drift check reports `PNG` when an image is missing or older than its HTML):
 
 ```bash
-python scripts/export_png.py docs/diagrams/architecture.html docs/diagrams/architecture.png 2
+python scripts/export_png.py docs/diagrams/<slug>.html docs/diagrams/<slug>.png 2
 ```
 
 The diagrams use the AITeCXO profile, selected by the `.diagram-design` file at the repository
 root. Nothing in them names a real account, bucket, address or person.
+
+## The diagrams
+
+### Architecture
+![The broker, its callers and the systems it reaches](architecture.png)
+
+### Inside the broker
+![The HTTP API, policy, stores, backends, approval links and audit head export](architecture-broker.png)
+
+### Grant, use, revoke
+![An allowed request on the STS backend, from request to confirmed revocation](sequence-grant.png)
+
+### A request that needs a human
+![A pending grant, the approval link, the decision and the pickup](sequence-approval.png)
+
+### Grant lifecycle
+![The five grant states and their transitions](state-grant.png)
+
+### ECS deployment
+![What infra/ecs.yaml creates and how it relates to the ceiling role](deployment.png)
