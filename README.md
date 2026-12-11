@@ -289,6 +289,12 @@ Not done, or not verified:
 - **The image is not pinned by digest at build time** (`python:3.13-slim` is a moving tag) and is not signed. The deploy script does pin the pushed image by digest in the task definition.
 - **`s3:PutObjectRetention` on explicit lock modes** and the behaviour of `If-None-Match` on a versioned, locked bucket follow the AWS documentation; the live test exercises the bucket-default path only.
 
+## Diagrams
+
+![Architecture: an agent, directly or through the MCP server, asks the broker; the broker reaches AWS STS and IAM, the S3 audit bucket, a chat channel and an identity provider; a human approver decides](docs/diagrams/architecture.png)
+
+More in [`docs/diagrams`](docs/diagrams/README.md): [inside the broker](docs/diagrams/architecture-broker.html), [grant, use, revoke](docs/diagrams/sequence-grant.html), [a request that needs a human](docs/diagrams/sequence-approval.html), [the grant lifecycle](docs/diagrams/state-grant.html) and [the ECS deployment](docs/diagrams/deployment.html). They are self-contained HTML files; open them in a browser.
+
 ## Policy
 
 See [`policy.example.yaml`](policy.example.yaml). Default deny. Only key hashes are stored. `python -m acb.cli check-policy` validates a policy and warns about prefixes like `reports*` that also match `reports-archive/`.

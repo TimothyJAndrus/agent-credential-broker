@@ -1,0 +1,71 @@
+# docs/diagrams/manifest.yaml
+# One entry per diagram. The file for an entry is docs/diagrams/<slug>.html.
+# `sources` lists the files where the depicted components, calls and states are declared.
+# After checking a diagram against the code, run
+#   diagram_drift.py <repo> --mark-verified <slug>
+version: 1
+profile: aitecxo
+diagrams:
+  - slug: architecture
+    type: architecture
+    title: "Credential broker: who talks to whom"
+    purpose: The broker, its callers and the outside systems it reaches, with the agent, approver and AWS sides as zones.
+    sources:
+      - acb/app.py
+      - acb/mcp_server.py
+      - acb/auth.py
+      - acb/approvals.py
+      - acb/notify.py
+      - acb/sso.py
+      - acb/audit_export.py
+      - acb/backends/sts_backend.py
+
+  - slug: architecture-broker
+    type: architecture
+    title: Inside the broker process
+    purpose: Detail of the broker node. The API, policy, grant store, audit log, backends, approval links and audit head export.
+    sources:
+      - acb/app.py
+      - acb/policy.py
+      - acb/scope.py
+      - acb/store.py
+      - acb/audit.py
+      - acb/audit_export.py
+      - acb/approvals.py
+      - acb/backends/*.py
+
+  - slug: sequence-grant
+    type: sequence
+    title: Grant, use, revoke (STS backend, rule says allow)
+    purpose: The main path, message by message, including what revocation does on AWS.
+    sources:
+      - acb/app.py
+      - acb/policy.py
+      - acb/backends/sts_backend.py
+
+  - slug: sequence-approval
+    type: sequence
+    title: A request that needs a human
+    purpose: Pending grant, link to chat, read-only GET, optional sign-in, one POST that decides, pickup.
+    sources:
+      - acb/app.py
+      - acb/approvals.py
+      - acb/notify.py
+      - acb/sso.py
+
+  - slug: state-grant
+    type: state-machine
+    title: Grant lifecycle
+    purpose: The five grant states and every transition the code makes between them.
+    sources:
+      - acb/store.py
+      - acb/app.py
+
+  - slug: deployment
+    type: deployment
+    title: What infra/ecs.yaml runs, and where
+    purpose: The ECS stack, its network and account boundaries, and its link to the ceiling role from the STS backend stack.
+    sources:
+      - infra/ecs.yaml
+      - infra/sts-backend.yaml
+      - Dockerfile
