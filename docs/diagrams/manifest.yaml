@@ -74,4 +74,5 @@ diagrams:
       - infra/ecs.yaml
       - infra/sts-backend.yaml
       - Dockerfile
+      - acb/dbcreds.py
     verified_commit: "bd540c5fdd24"

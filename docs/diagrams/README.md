@@ -11,7 +11,7 @@ exported from it; the pictures are at the end of this page.
 | [`sequence-grant.html`](sequence-grant.html) | The main path on the STS backend when a rule says `allow`: request, `AssumeRole` with a session policy, credentials returned once, use against S3, revoke, the deny written to the role, and the canary that confirms it. |
 | [`sequence-approval.html`](sequence-approval.html) | A rule that says `approve`: the grant is `pending`, a link goes to chat, `GET` only shows, sign-in happens when `require_sso` is true, one `POST` decides, and the agent picks up the credentials. |
 | [`state-grant.html`](state-grant.html) | The grant lifecycle: `pending`, `approved`, `issued`, `denied`, `revoked`, and each transition in `acb/app.py`. |
-| [`deployment.html`](deployment.html) | What `infra/ecs.yaml` creates and how it relates to the ceiling role from `infra/sts-backend.yaml`. |
+| [`deployment.html`](deployment.html) | What `infra/ecs.yaml` creates and how it relates to the ceiling role from `infra/sts-backend.yaml`: the task, PostgreSQL in private subnets, the RDS-managed secret the task reads per connection, and the config it reads at start. |
 
 What the diagrams leave out, on purpose:
 
@@ -21,7 +21,8 @@ What the diagrams leave out, on purpose:
   `decided_by: expired`. An issued credential that has run out stays `issued`.
 - The resource server path of the JWT backend (`/v1/introspect`, JWKS) is not drawn.
 - In the deployment diagram: the ECR repository, the log group, the security groups, the
-  target group and listeners, and the internet gateway.
+  target group and listeners, the internet gateway, the subnet and route-table split, and the
+  database's parameter group. With `CreateDatabase=false` there is no database node.
 - No data-model diagram. The schema is one `grants` table plus a nonce table and the audit
   chain, and the column that matters (`state`) is the state diagram.
 
