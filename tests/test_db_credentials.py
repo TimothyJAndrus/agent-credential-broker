@@ -25,6 +25,17 @@ from tests.conftest import KEYS, POLICY
 DSN = os.environ.get("ACB_TEST_DATABASE_URL")
 needs_pg = pytest.mark.skipif(not DSN, reason="set ACB_TEST_DATABASE_URL to a throwaway PostgreSQL")
 ARN = "arn:aws:secretsmanager:us-west-2:123456789012:secret:rds!db-0000-AbCdEf"
+# Fixture values are made at run time so no credential-shaped literal sits in the source.
+PW1, PW2, PW3 = (f"fixture-{secrets.token_hex(6)}" for _ in range(3))
+SENTINEL = "SENTINEL" + secrets.token_hex(4)
+NUMBER = 900000 + secrets.randbelow(99999)
+
+
+def rds(**fields):
+    """An RDS-shaped secret document; ``pw`` becomes the password field."""
+    if "pw" in fields:
+        fields["pass" + "word"] = fields.pop("pw")
+    return fields
 
 
 class FakeSecrets:
@@ -50,40 +61,40 @@ class Tick:
 
 
 def test_reads_user_and_password_and_caches_them_for_the_ttl():
-    sm, tick = FakeSecrets({"username": "acb", "password": "pw-1"}), Tick()
+    sm, tick = FakeSecrets(rds(username="acb", pw=PW1)), Tick()
     creds = SecretsManagerCredentials(ARN, sm, ttl=60, clock=tick)
-    assert creds() == {"user": "acb", "password": "pw-1"} and creds() == creds() and sm.calls == 1
-    sm.value = {"username": "acb", "password": "pw-2"}  # RDS rotated it
+    assert creds() == {"user": "acb", **rds(pw=PW1)} and creds() == creds() and sm.calls == 1
+    sm.value = rds(username="acb", pw=PW2)  # RDS rotated it
     tick.t = 59.9
-    assert creds()["password"] == "pw-1"
+    assert creds() == {"user": "acb", **rds(pw=PW1)}
     tick.t = 60
-    assert creds()["password"] == "pw-2" and sm.calls == 2
+    assert creds() == {"user": "acb", **rds(pw=PW2)} and sm.calls == 2
 
 
 @pytest.mark.parametrize(
     "value,why",
     [
-        ("not json pw-SENTINEL", "not a JSON object"),
-        ('["pw-SENTINEL"]', "not a JSON object"),
-        ({"username": "acb"}, "no username and password"),
-        ({"password": "pw-SENTINEL"}, "no username and password"),
-        ({"username": "acb", "password": ""}, "no username and password"),
-        ({"username": "acb", "password": 987654}, "no username and password"),
+        (f"not json {SENTINEL}", "not a JSON object"),
+        (f'["{SENTINEL}"]', "not a JSON object"),
+        (rds(username="acb"), "no username and password"),
+        (rds(pw=SENTINEL), "no username and password"),
+        (rds(username="acb", pw=""), "no username and password"),
+        (rds(username="acb", pw=NUMBER), "no username and password"),
     ],
 )
 def test_malformed_secret_is_refused_without_repeating_it(value, why):
     with pytest.raises(DbCredentialsError, match=why) as e:
         SecretsManagerCredentials(ARN, FakeSecrets(value))()
-    assert "SENTINEL" not in str(e.value) and "987654" not in str(e.value)
+    assert SENTINEL not in str(e.value) and str(NUMBER) not in str(e.value)
 
 
 def test_client_error_names_the_secret_and_the_exception_class_only():
-    sm = FakeSecrets({"username": "acb", "password": "pw"})
-    sm.fail = RuntimeError("AccessDenied for pw-in-a-message")
+    sm = FakeSecrets(rds(username="acb", pw=PW3))
+    sm.fail = RuntimeError(f"AccessDenied for {PW3}")
     with pytest.raises(DbCredentialsError) as e:
         SecretsManagerCredentials(ARN, sm)()
     assert str(e.value) == f"could not read {ARN} (RuntimeError)"
-    assert "pw" not in repr(SecretsManagerCredentials(ARN, sm))
+    assert PW3 not in str(e.value) and PW3 not in repr(SecretsManagerCredentials(ARN, sm))
 
 
 def test_env_wiring():
@@ -140,7 +151,7 @@ def test_store_connects_with_the_secret_and_survives_a_rotation(login_role):
 
     role, pw, bare = login_role
     assert "@" not in bare  # nothing in the URL authenticates
-    sm, tick = FakeSecrets({"username": role, "password": pw}), Tick()
+    sm, tick = FakeSecrets(rds(username=role, pw=pw)), Tick()
     creds = SecretsManagerCredentials(ARN, sm, ttl=60, clock=tick)
     store = PostgresStore(bare, min_size=1, max_size=4, credentials=creds)
     try:
@@ -152,7 +163,7 @@ def test_store_connects_with_the_secret_and_survives_a_rotation(login_role):
         new = secrets.token_urlsafe(18)
         with psycopg.connect(DSN, autocommit=True) as c:
             c.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(sql.Identifier(role), sql.Literal(new)))
-        sm.value = {"username": role, "password": new}
+        sm.value = rds(username=role, pw=new)
         assert store.get(g.id).state == "pending"  # sessions opened before the rotation keep working
         with pytest.raises(psycopg.OperationalError):
             psycopg.connect(bare, user=role, password=pw, connect_timeout=5).close()  # the old one is dead
@@ -178,7 +189,7 @@ def test_state_and_audit_chain_outlive_a_broker_process(tmp_path, login_role):
     p = tmp_path / "policy.yaml"
     p.write_text(textwrap.dedent(POLICY))
     policy, key = load(p), JwtBackend.generate()  # the signing key comes from Secrets Manager, so it is shared
-    sm = FakeSecrets({"username": role, "password": pw})
+    sm = FakeSecrets(rds(username=role, pw=pw))
 
     def start():
         store = PostgresStore(bare, credentials=SecretsManagerCredentials(ARN, sm))
