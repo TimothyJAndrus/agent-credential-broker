@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 from urllib.parse import quote, urlsplit
 
 import jwt
@@ -308,7 +309,7 @@ def test_unsigned_or_stale_slack_requests_are_refused(cb, how):
     req = interaction(slack_buttons(cb)["Approve"])
     now = int(cb.clock())
     kwargs = {
-        "wrong secret": {"secret": "not-the-signing-secret"},
+        "wrong secret": {"secret": secrets.token_hex(16)},
         "stale": {"ts": str(now - 301)},
         "future": {"ts": str(now + 301)},
         "no timestamp": {"ts": ""},
