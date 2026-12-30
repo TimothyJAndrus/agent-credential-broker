@@ -9,6 +9,9 @@ python -m acb.cli verify-audit PATH --against s3://bucket/prefix [--server-id ID
 python -m acb.cli export-audit-head PATH --to s3://bucket/prefix [--server-id ID]
                                       [--lock-mode GOVERNANCE|COMPLIANCE --retention-days N]
 python -m acb.cli check-policy PATH
+python -m acb.cli telegram-webhook POLICY CHANNEL --set --dedicated-bot | --delete
+                                      # register (or remove) the webhook for a Telegram
+                                      # notifier with mode: callback
 
 verify-audit and export-audit-head take --database-url postgresql://... instead of PATH
 for the PostgreSQL audit chain. Without --lock-mode the bucket's default retention applies.
@@ -60,7 +63,7 @@ def _open_chain(a: argparse.Namespace):
         yield log, read_records(a.path)
 
 
-def main(argv: list[str], s3_client=None, secrets_client=None) -> int:
+def main(argv: list[str], s3_client=None, secrets_client=None, http=None) -> int:
     if not argv:
         print(__doc__)
         return 2
@@ -140,8 +143,75 @@ def main(argv: list[str], s3_client=None, secrets_client=None) -> int:
         for w in p.warnings:
             print(f"warning: {w}")
         return 0
+    if cmd == "telegram-webhook" and rest:
+        return _telegram_webhook(rest, http)
     print(__doc__)
     return 2
+
+
+SHARED_BOT_WARNING = """\
+refused: setting a webhook stops getUpdates for this bot. Any other program that long-polls
+the same bot (a chat assistant, a gateway) goes deaf until the webhook is deleted. Use a bot
+that only this broker uses, then pass --dedicated-bot. URL-mode buttons need no webhook."""
+
+
+def _telegram_webhook(rest: list[str], http=None, environ=None) -> int:
+    import os
+
+    from . import notify
+    from .policy import PolicyError, load
+
+    p = argparse.ArgumentParser(prog="acb telegram-webhook", add_help=False)
+    p.add_argument("policy")
+    p.add_argument("channel")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--set", action="store_true")
+    g.add_argument("--delete", action="store_true")
+    p.add_argument("--dedicated-bot", action="store_true")
+    try:
+        a = p.parse_args(rest)
+    except SystemExit:
+        print(__doc__)
+        return 2
+    try:
+        policy = load(a.policy)
+    except PolicyError as e:
+        print(f"invalid: {e}")
+        return 1
+    cfg = policy.approvals
+    n = next((x for x in (cfg.notifiers if cfg else ()) if x.name == a.channel), None)
+    if n is None or n.kind != "telegram" or n.mode != "callback":
+        print(f"no telegram notifier named {a.channel!r} with mode: callback in {a.policy}")
+        return 1
+    if a.set and not a.dedicated_bot:
+        print(SHARED_BOT_WARNING)
+        return 2
+    env = os.environ if environ is None else environ
+    if http is None:
+        import httpx2
+
+        http = httpx2.Client(timeout=10.0, follow_redirects=False)
+    try:
+        token = notify.bot_token(n, env)
+        if a.delete:
+            notify.telegram_call(http, token, "deleteWebhook", {"drop_pending_updates": True})
+            print(f"webhook deleted for channel {a.channel}")
+            return 0
+        secret = env.get(n.verify_env, "")
+        if not secret:
+            print(f"environment variable {n.verify_env} is not set")
+            return 1
+        url = f"{cfg.public_url}/approve/telegram/{n.name}/webhook"
+        if not notify.button_allowed(url):
+            print(f"Telegram only delivers to a public https URL; {cfg.public_url} is not one")
+            return 1
+        body = {"url": url, "secret_token": secret, "allowed_updates": ["callback_query"], "drop_pending_updates": True}
+        notify.telegram_call(http, token, "setWebhook", body)
+    except notify.NotifyError as e:
+        print(f"failed: {e}")
+        return 1
+    print(f"webhook set: {url} (callback_query only)")
+    return 0
 
 
 if __name__ == "__main__":

@@ -6,10 +6,10 @@ exported from it; the pictures are at the end of this page.
 
 | Diagram | Shows |
 |---|---|
-| [`architecture.html`](architecture.html) | The broker, who calls it (an agent directly or through the MCP server, a human approver) and what it reaches: AWS STS and IAM on the ceiling role, the S3 audit bucket, a chat channel, an identity provider. Zones are the agent side, the approver side and the AWS account. |
+| [`architecture.html`](architecture.html) | The broker, who calls it (an agent directly or through the MCP server, a human approver) and what it reaches: AWS STS and IAM on the ceiling role, the S3 audit bucket, a chat channel (and, in callback or interactive mode, the button press it posts back), an identity provider. Zones are the agent side, the approver side and the AWS account. |
 | [`architecture-broker.html`](architecture-broker.html) | Inside the broker process: the HTTP API, policy, grant store, audit log, the JWT and STS backends, approval links and the audit head export. |
 | [`sequence-grant.html`](sequence-grant.html) | The main path on the STS backend when a rule says `allow`: request, `AssumeRole` with a session policy, credentials returned once, use against S3, revoke, the deny written to the role, and the canary that confirms it. |
-| [`sequence-approval.html`](sequence-approval.html) | A rule that says `approve`: the grant is `pending`, a link goes to chat, `GET` only shows, sign-in happens when `require_sso` is true, one `POST` decides, and the agent picks up the credentials. |
+| [`sequence-approval.html`](sequence-approval.html) | A rule that says `approve`: the grant is `pending`, Approve and Deny buttons go to chat (each a link that makes one decision), `GET` only shows, sign-in happens when `require_sso` is true, one `POST` decides, and the agent picks up the credentials. |
 | [`state-grant.html`](state-grant.html) | The grant lifecycle: `pending`, `approved`, `issued`, `denied`, `revoked`, and each transition in `acb/app.py`. |
 | [`deployment.html`](deployment.html) | What `infra/ecs.yaml` creates and how it relates to the ceiling role from `infra/sts-backend.yaml`: the task, PostgreSQL in private subnets, the RDS-managed secret the task reads per connection, and the config it reads at start. |
 

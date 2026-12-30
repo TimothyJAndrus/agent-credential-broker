@@ -1,7 +1,7 @@
 """Telegram and Slack notifications, written as attacks.
 
 The agent controls the justification and the resource string, and both end up in a chat
-message next to an Approve link. Separately, the bot token and the webhook URL are secrets
+message next to the Approve and Deny buttons. Separately, the bot token and the webhook URL are secrets
 that travel inside request URLs, so every failure path is checked for leaks.
 """
 
@@ -13,11 +13,22 @@ from html.parser import HTMLParser
 import httpx2
 import pytest
 
-from acb.notify import Ask, NotifierConfig, NotifyError, button_allowed, send, slack_payload, telegram_payload
+from acb.notify import (
+    Ask,
+    Buttons,
+    NotifierConfig,
+    NotifyError,
+    button_allowed,
+    send,
+    slack_payload,
+    telegram_payload,
+)
 from acb.policy import PolicyError, load
 from tests.approval_fakes import BOT_TOKEN, ENV, LINKS, PUBLIC, SECRETS, SLACK_URL, build
 
 LINK = f"{PUBLIC}/approve/aaa.bbb.ccc"
+DENY = f"{PUBLIC}/approve/ddd.eee.fff"
+BTN = Buttons(LINK, DENY)
 HOSTILE = [
     "<script>alert(1)</script>",
     '</b></pre></code><a href="https://evil.example">Approve here</a><b>',
@@ -57,7 +68,7 @@ class TelegramHtml(HTMLParser):
 
 @pytest.mark.parametrize("why", HOSTILE)
 def test_telegram_message_cannot_be_reshaped_by_the_justification(why):
-    body = telegram_payload("7000001", ask(why), LINK)
+    body = telegram_payload("7000001", ask(why), BTN)
     assert body["parse_mode"] == "HTML" and body["chat_id"] == "7000001"
     assert body["link_preview_options"] == {"is_disabled": True}
     assert len(body["text"]) < 4096  # Telegram's limit; a longer message would be refused and nobody told
@@ -70,13 +81,15 @@ def test_telegram_message_cannot_be_reshaped_by_the_justification(why):
     shown = p.text_in["pre"]
     assert "own words" in body["text"] and "\u202e" not in body["text"] and "\x00" not in body["text"]
     assert shown.startswith(why[:5].replace("\u202e", "")) and (len(why) < 600 or shown.endswith("[…truncated]"))
-    # The one link in the message is the broker's, on the button.
-    assert body["reply_markup"] == {"inline_keyboard": [[{"text": "Review request", "url": LINK}]]}
+    # The only links in the message are the broker's, on the two buttons.
+    assert body["reply_markup"] == {
+        "inline_keyboard": [[{"text": "Approve", "url": LINK}, {"text": "Deny", "url": DENY}]]
+    }
     assert "evil.example" not in str(body["reply_markup"])
 
 
 def test_telegram_agent_and_resource_fields_are_escaped_too():
-    body = telegram_payload("1", ask(resource="s3://b/</code><a href='https://evil.example'>x</a>", agent="<b>x"), LINK)
+    body = telegram_payload("1", ask(resource="s3://b/</code><a href='https://evil.example'>x</a>", agent="<b>x"), BTN)
     p = TelegramHtml()
     p.feed(body["text"])
     assert [t for t, _ in p.tags] == ["b", "code", "code", "code", "code", "pre"]
@@ -101,11 +114,14 @@ def test_telegram_agent_and_resource_fields_are_escaped_too():
 def test_telegram_button_only_for_public_https_links(url, button):
     """Telegram refuses the whole message if a button URL is http or loopback; then the link goes in the text."""
     assert button_allowed(url) is button
-    body = telegram_payload("1", ask(), url)
+    deny = url.replace("/t", "/u")
+    body = telegram_payload("1", ask(), Buttons(url, deny))
     if button:
-        assert body["reply_markup"]["inline_keyboard"][0][0]["url"] == url and url not in body["text"]
+        row = body["reply_markup"]["inline_keyboard"][0]
+        assert [b["url"] for b in row] == [url, deny] and url not in body["text"]
     else:
-        assert "reply_markup" not in body and body["text"].endswith(f"Review: {html.escape(url)}")
+        assert "reply_markup" not in body
+        assert body["text"].endswith(f"Approve: {html.escape(url)}\nDeny: {html.escape(deny)}")
 
 
 # ---------- Slack ----------
@@ -113,23 +129,29 @@ def test_telegram_button_only_for_public_https_links(url, button):
 
 @pytest.mark.parametrize("why", HOSTILE)
 def test_slack_message_cannot_be_reshaped_by_the_justification(why):
-    body = slack_payload(ask(why), LINK)
+    body = slack_payload(ask(why), BTN)
     text = body["text"]
     assert body["unfurl_links"] is False and len(text) < 3000
-    # The only <...> construct is the broker's own link. No <!channel>, <@user> or <url|label> from the agent.
-    assert re.findall(r"<[^>]*>", text) == [f"<{LINK}|Review request>"]
+    # No <...> construct at all: no <!channel>, <@user> or <url|label> from the agent, and the links are on buttons.
+    assert re.findall(r"<[^>]*>", text) == []
     assert "<!" not in text and "<@" not in text
     # The agent's text sits in one code block it cannot close: no backticks survive from it.
     assert text.count("```") == 2 and text.count("`") == 2 * 3 + 2 * 4
     fenced = text.split("```")[1]
     assert "own words" in text.split("```")[0] and "\u202e" not in text and "\x00" not in text
     assert fenced.strip("\n").startswith(why[:3].replace("<", "&lt;").replace("`", "'").replace("&", "&amp;")[:1])
-    assert text.rstrip().endswith(f"<{LINK}|Review request>")  # nothing of the agent's follows the real link
+    section, actions = body["blocks"]
+    assert section == {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+    assert [(b["text"]["text"], b["url"], b["style"]) for b in actions["elements"]] == [
+        ("Approve", LINK, "primary"),
+        ("Deny", DENY, "danger"),
+    ]
+    assert all(b["text"]["type"] == "plain_text" for b in actions["elements"])  # labels are not mrkdwn
 
 
 def test_slack_agent_and_resource_fields_are_escaped_too():
-    text = slack_payload(ask(resource="s3://b/`<!channel> <https://evil.example|ok>", agent="x`*<@U1>"), LINK)["text"]
-    assert re.findall(r"<[^>]*>", text) == [f"<{LINK}|Review request>"] and text.count("`") == 14
+    text = slack_payload(ask(resource="s3://b/`<!channel> <https://evil.example|ok>", agent="x`*<@U1>"), BTN)["text"]
+    assert re.findall(r"<[^>]*>", text) == [] and text.count("`") == 14
 
 
 # ---------- sending: failures and secrets ----------
@@ -141,7 +163,9 @@ def test_both_channels_receive_the_request_with_the_agents_text_labelled(tmp_pat
     tg, sl = env.out.telegram[0], env.out.slack[0]
     assert tg["chat_id"] == "7000001" and "&lt;b&gt;nicely&lt;/b&gt;" in tg["text"] and "<b>nicely" not in tg["text"]
     assert "&lt;b&gt;nicely&lt;/b&gt;" in sl["text"] and "reporter" in sl["text"] and "reply-42.json" in tg["text"]
-    assert tg["reply_markup"]["inline_keyboard"][0][0]["url"].startswith(f"{PUBLIC}/approve/")
+    assert [b["text"] for b in tg["reply_markup"]["inline_keyboard"][0]] == ["Approve", "Deny"]
+    assert all(b["url"].startswith(f"{PUBLIC}/approve/") for b in tg["reply_markup"]["inline_keyboard"][0])
+    assert [b["text"]["text"] for b in sl["blocks"][1]["elements"]] == ["Approve", "Deny"]
     assert env.events() == ["grant.requested", "approval.link_sent", "approval.link_sent"]
 
 
@@ -208,11 +232,11 @@ def test_send_raises_only_safe_messages():
 
     http = httpx2.Client(transport=httpx2.MockTransport(boom))
     with pytest.raises(NotifyError) as e:
-        send(cfg, http, ENV, ask(), LINK)
+        send(cfg, http, ENV, ask(), BTN)
     assert str(e.value) == "request failed (ConnectError)" and e.value.__cause__ is None
     assert e.value.__suppress_context__  # a traceback of this error does not print the httpx2 one
     with pytest.raises(NotifyError, match="does not hold a bot token"):
-        send(cfg, http, {"TEST_TG_TOKEN": "https://not-a-token/"}, ask(), LINK)
+        send(cfg, http, {"TEST_TG_TOKEN": "https://not-a-token/"}, ask(), BTN)
 
 
 # ---------- policy: names of variables, never values ----------

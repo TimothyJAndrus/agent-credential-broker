@@ -152,8 +152,7 @@ def test_approval_link_decides_once_across_instances(tmp_path):
             node, path = args
             browser = TestClient(apps[node], base_url=PUBLIC)
             barrier.wait()
-            verdict = "approve" if node % 2 else "deny"
-            return path, browser.post(path, data={"decision": verdict}).status_code
+            return path, browser.post(path, data={"decision": "approve"}).status_code
 
         with ThreadPoolExecutor(30) as ex:
             results = list(ex.map(click, [(n, path) for path in paths for n in range(3)]))

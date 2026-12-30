@@ -15,6 +15,22 @@ was sent to and a random id, and expires when the grant's approval window closes
   ``sso.py``) and a CSRF token. Without it, holding the link is the whole authority,
   and the audit record says ``by: link:<channel>``.
 
+Buttons. Each message has two buttons, Approve and Deny. In ``url`` mode (the default) each
+opens its own link whose token also names the one decision it can make (``act``); its page
+shows the request and a single confirm button, because opening a URL must never decide.
+Two optional modes need the chat service to call the broker back:
+
+- Telegram ``callback``: the buttons carry ``callback_data`` (decision, grant and a MAC under
+  the broker's key, 64 bytes at most) and Telegram posts each press to
+  ``/approve/telegram/{channel}/webhook`` with the secret token set by ``setWebhook``. Setting
+  a webhook turns off ``getUpdates`` for that bot, so callback mode needs a dedicated bot.
+- Slack ``interactive``: the buttons carry an approval token in ``value`` and Slack posts each
+  press to ``/approve/slack/{channel}/interactive``, signed with the app's signing secret.
+
+In both, the person is identified by their chat account (``approvers.<name>.telegram`` or
+``.slack``), so neither mode is allowed with ``require_sso: true``. Each message decides once:
+the press consumes a single-use id before the same ``decide`` runs.
+
 The link is never returned to the agent, never logged and never written to the audit
 log; audit records carry only the link's random id.
 """
@@ -25,23 +41,24 @@ import hashlib
 import hmac
 import html
 import ipaddress
+import json
 import logging
 import os
 import re
 import secrets
 import time
 from dataclasses import dataclass
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 import jwt
 from cryptography.hazmat.primitives import serialization
 from fastapi import HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from . import notify
 from .backends.jwt_backend import ISSUER
-from .notify import Ask, NotifierConfig, NotifyError
+from .notify import Ask, Buttons, NotifierConfig, NotifyError
 from .sso import MATCH_CLAIMS, OidcClient, SsoConfig, SsoError, loopback_http, match_approver
 
 log = logging.getLogger("acb.approvals")
@@ -54,6 +71,9 @@ FLOW_COOKIE = "acb_sso_flow"
 COOKIE_PATH = "/approve"
 FLOW_SECONDS = 600
 MAX_FORM = 8192
+MAX_CALLBACK = 65536  # bytes of a Telegram update or a Slack interaction payload
+SLACK_SKEW = 300  # seconds a Slack request timestamp may differ from the broker's clock
+VERDICTS = ("approve", "deny")
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _PUBLIC_URL = re.compile(r"^(https?)://([A-Za-z0-9.-]+)(:\d{1,5})?$")
@@ -62,7 +82,21 @@ _CHAT_ID = re.compile(r"^(-?\d{1,20}|@[A-Za-z0-9_]{1,64})$")
 # A claim name: "groups", "roles", or a namespaced one such as "https://example.com/groups" (Auth0).
 _CLAIM_NAME = re.compile(r"^[A-Za-z0-9_:/.-]{1,200}$")
 # Keys that would hold a secret itself. The policy file only ever names an environment variable.
-_SECRET_KEYS = ("bot_token", "token", "webhook_url", "webhook", "client_secret", "secret")
+_SECRET_KEYS = (
+    "bot_token",
+    "token",
+    "webhook_url",
+    "webhook",
+    "client_secret",
+    "secret",
+    "signing_secret",
+    "webhook_secret",
+)
+_CHAT_USER = {"telegram": re.compile(r"^\d{1,20}$"), "slack": re.compile(r"^[UW][A-Z0-9]{2,20}$")}
+_NOTIFY_KEYS = {
+    "telegram": {"type", "name", "chat_id", "bot_token_env", "mode", "webhook_secret_env"},
+    "slack": {"type", "name", "webhook_url_env", "mode", "signing_secret_env"},
+}
 
 
 class ApprovalConfigError(ValueError):
@@ -76,6 +110,7 @@ class ApprovalsConfig:
     sso: SsoConfig | None = None
     sso_approvers: tuple[tuple[str, str, str], ...] = ()  # (approver, claim, exact value)
     notifiers: tuple[NotifierConfig, ...] = ()
+    chat_approvers: tuple[tuple[str, str, str], ...] = ()  # (approver, "telegram" | "slack", user id)
 
 
 # ---------- policy ----------
@@ -117,9 +152,28 @@ def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) ->
             raise ApprovalConfigError(f"{name}: names starting with 'link:' are reserved for approval-link decisions")
     raw = doc.get("approvals")
     with_sso = [n for n, a in approvers.items() if isinstance(a, dict) and a.get("sso")]
+    chat_approvers: list[tuple[str, str, str]] = []
+    for name, a in approvers.items():
+        for service in ("telegram", "slack"):
+            if not isinstance(a, dict) or a.get(service) is None:
+                continue
+            ident = a[service]
+            uid = ident.get("user_id") if isinstance(ident, dict) and set(ident) == {"user_id"} else None
+            uid = str(uid) if isinstance(uid, int | str) and not isinstance(uid, bool) else None
+            if uid is None or not _CHAT_USER[service].match(uid):
+                raise ApprovalConfigError(
+                    f"approvers.{name}.{service} must be {{user_id: ...}} with the person's {service} user id"
+                )
+            if any((service, uid) == (s, u) for _, s, u in chat_approvers):
+                raise ApprovalConfigError(
+                    f"approvers.{name}.{service}: that user is already mapped to another approver"
+                )
+            chat_approvers.append((str(name), service, uid))
     if raw is None:
         if with_sso:
             raise ApprovalConfigError(f"approvers.{with_sso[0]}.sso needs an approvals.sso provider")
+        if chat_approvers:
+            raise ApprovalConfigError(f"approvers.{chat_approvers[0][0]}.{chat_approvers[0][1]} needs approvals.notify")
         return None
     if not isinstance(raw, dict):
         raise ApprovalConfigError("approvals must be a mapping")
@@ -209,25 +263,59 @@ def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) ->
         if not isinstance(n, dict) or n.get("type") not in notify.KINDS:
             raise ApprovalConfigError(f"{where}.type must be one of {notify.KINDS}")
         kind = n["type"]
+        extra = set(n) - _NOTIFY_KEYS[kind] - set(_SECRET_KEYS)
+        if extra:
+            raise ApprovalConfigError(f"{where}: unknown key(s) {sorted(extra)}")
+        mode = n.get("mode", "url")
+        if mode not in notify.MODES[kind]:
+            raise ApprovalConfigError(f"{where}.mode must be one of {notify.MODES[kind]}")
         channel = n.get("name", kind)
         if not isinstance(channel, str) or not _CHANNEL.match(channel):
             raise ApprovalConfigError(f"{where}.name must be lowercase letters, digits, '-' or '_' (max 32)")
         if any(x.name == channel for x in notifiers):
             raise ApprovalConfigError(f"{where}: channel name {channel!r} is used twice; set a distinct name")
+        verify_key = {"telegram": "webhook_secret_env", "slack": "signing_secret_env"}[kind]
+        if mode == "url":
+            if n.get(verify_key) is not None:
+                raise ApprovalConfigError(f"{where}.{verify_key} is only used with mode: {notify.MODES[kind][1]}")
+            verify_env = ""
+        else:
+            if require_sso:
+                raise ApprovalConfigError(
+                    f"{where}.mode: {mode} identifies the approver by their {kind} account, not your identity "
+                    "provider, so it cannot be used with approvals.require_sso: true"
+                )
+            if not any(svc == kind for _, svc, _ in chat_approvers):
+                raise ApprovalConfigError(
+                    f"{where}.mode: {mode} needs at least one approver with {{{kind}: {{user_id: ...}}}}"
+                )
+            verify_env = _env_name(n, verify_key, where)
         if kind == "telegram":
             chat = str(n.get("chat_id", ""))
             if not _CHAT_ID.match(chat):
                 raise ApprovalConfigError(f"{where}.chat_id must be a numeric chat id or @channelname")
-            notifiers.append(NotifierConfig(kind, channel, _env_name(n, "bot_token_env", where), chat))
+            if mode == "callback" and chat.startswith("@"):
+                raise ApprovalConfigError(f"{where}.chat_id must be numeric with mode: callback")
+            notifiers.append(
+                NotifierConfig(kind, channel, _env_name(n, "bot_token_env", where), chat, mode, verify_env)
+            )
         else:
-            notifiers.append(NotifierConfig(kind, channel, _env_name(n, "webhook_url_env", where)))
+            notifiers.append(
+                NotifierConfig(kind, channel, _env_name(n, "webhook_url_env", where), "", mode, verify_env)
+            )
     if plain_http:
         warnings.append("approvals.public_url is plain http: approval links cross the network unencrypted")
-    if notifiers and not require_sso:
+    if any(n.mode == "url" for n in notifiers) and not require_sso:
         warnings.append(
             "approvals.require_sso is false: anyone who can read an approval link can decide the request it names"
         )
-    return ApprovalsConfig(url, require_sso, sso, tuple(identities), tuple(notifiers))
+    unused = {svc for _, svc, _ in chat_approvers} - {n.kind for n in notifiers if n.mode != "url"}
+    if unused:
+        warnings.append(
+            f"approvers list {sorted(unused)} accounts, but no {sorted(unused)} notifier uses callback or interactive"
+            " mode, so those accounts are never asked"
+        )
+    return ApprovalsConfig(url, require_sso, sso, tuple(identities), tuple(notifiers), tuple(chat_approvers))
 
 
 # ---------- signing ----------
@@ -312,8 +400,14 @@ def _message(status: int, title: str, text: str) -> HTMLResponse:
     return _page(status, title, f"<p>{html.escape(text)}</p>")
 
 
-def render_request(ask: Ask, action_path: str, channel: str, signed_in_as: str | None, csrf: str | None) -> str:
-    """The body of the decision page. Pure, so tests can feed it hostile text directly."""
+def render_request(
+    ask: Ask, action_path: str, channel: str, signed_in_as: str | None, csrf: str | None, only: str | None = None
+) -> str:
+    """The body of the decision page. Pure, so tests can feed it hostile text directly.
+
+    ``only`` ("approve" or "deny") is set for a link behind one button: the page then offers that
+    decision alone, as a confirmation of the tap that opened it.
+    """
     e = html.escape
     hidden = f'<input type="hidden" name="csrf" value="{e(csrf)}">' if csrf else ""
     who = (
@@ -337,9 +431,9 @@ def render_request(ask: Ask, action_path: str, channel: str, signed_in_as: str |
         f"{who}"
         f'<form method="post" action="{e(action_path)}">{hidden}'
         '<label>Note for the audit log (optional)<br><input type="text" name="note" maxlength="500"></label><br>'
-        '<button type="submit" name="decision" value="approve">Approve</button>'
-        '<button type="submit" name="decision" value="deny">Deny</button>'
-        "</form>"
+        + ("" if only == "deny" else '<button type="submit" name="decision" value="approve">Approve</button>')
+        + ("" if only == "approve" else '<button type="submit" name="decision" value="deny">Deny</button>')
+        + "</form>"
     )
 
 
@@ -358,20 +452,41 @@ class ApprovalLinks:
         self.origin = cfg.public_url
         self.secure = cfg.public_url.startswith("https://")
         self.approver_names = {name for name, _, _ in cfg.sso_approvers}
+        self.chat_users = {(svc, uid): name for name, svc, uid in cfg.chat_approvers}
+        self.by_channel = {n.name: n for n in cfg.notifiers}
         self.oidc = (
             OidcClient(cfg.sso, f"{cfg.public_url}{COOKIE_PATH}/sso/callback", http, env, clock) if cfg.sso else None
         )
 
     # -- minting and sending ---------------------------------------------------------------
 
-    def mint(self, g, channel: str) -> tuple[str, str]:
-        """Return (link, link id). Only the id may be logged or audited."""
+    def token(self, g, channel: str, act: str | None = None) -> tuple[str, str]:
+        """Return (signed token, its id). ``act`` limits the token to one decision."""
         jti = secrets.token_urlsafe(16)
-        token = self.signer.sign(LINK_AUD, g.approve_by, grant=g.id, ch=channel, jti=jti)
+        extra = {"act": act} if act else {}
+        return self.signer.sign(LINK_AUD, g.approve_by, grant=g.id, ch=channel, jti=jti, **extra), jti
+
+    def mint(self, g, channel: str, act: str | None = None) -> tuple[str, str]:
+        """Return (link, link id). Only the id may be logged or audited."""
+        token, jti = self.token(g, channel, act)
         return f"{self.cfg.public_url}{COOKIE_PATH}/{token}", jti
 
+    def callback_data(self, verdict: str, grant_id: str, channel: str) -> str:
+        """Telegram callback_data: ``a|<grant>|<mac>`` or ``d|...``. 61 bytes for a broker grant id."""
+        mac = self.signer.derive("telegram-callback", f"{verdict}|{grant_id}|{channel}")[:32]
+        return f"{verdict[0]}|{grant_id}|{mac}"
+
+    def buttons(self, g, n: NotifierConfig) -> tuple[Buttons, dict]:
+        """What this notifier's two buttons carry, and the ids the audit record may name."""
+        if n.mode == "callback":
+            return Buttons(*(self.callback_data(v, g.id, n.name) for v in VERDICTS)), {"mode": "callback"}
+        (a, a_id), (d, d_id) = (
+            (self.token(g, n.name, v) if n.mode == "interactive" else self.mint(g, n.name, v)) for v in VERDICTS
+        )
+        return Buttons(a, d), {"mode": n.mode, "links": {"approve": a_id, "deny": d_id}}
+
     def announce(self, g) -> None:
-        """Send one fresh link per notifier. Never raises: the grant stays pending whatever happens here."""
+        """Send one message per notifier, each with fresh buttons. Never raises: the grant stays pending."""
         if not self.cfg.notifiers or g.approve_by is None:
             return
         action, _, resource = g.scope.partition(":")
@@ -379,19 +494,19 @@ class ApprovalLinks:
 
         def work():
             for n in self.cfg.notifiers:
-                jti = None
+                ids: dict = {}
                 try:
-                    link, jti = self.mint(g, n.name)
-                    notify.send(n, self.http, self.env, ask, link)
+                    buttons, ids = self.buttons(g, n)
+                    notify.send(n, self.http, self.env, ask, buttons)
                 except NotifyError as e:
                     reason = str(e)
                 except Exception as e:  # noqa: BLE001 (str(e) may hold the request URL, which is the secret)
                     reason = f"unexpected error ({type(e).__name__})"
                 else:
-                    self.audit.write("approval.link_sent", grant=g.id, channel=n.name, link=jti)
+                    self.audit.write("approval.link_sent", grant=g.id, channel=n.name, **ids)
                     continue
                 log.warning("approval notification for %s via %s failed: %s", g.id, n.name, reason)
-                self.audit.write("approval.notify_failed", grant=g.id, channel=n.name, link=jti, error=reason)
+                self.audit.write("approval.notify_failed", grant=g.id, channel=n.name, error=reason, **ids)
 
         try:
             self.run_async(work)
@@ -412,6 +527,8 @@ class ApprovalLinks:
             if audit_failure:
                 self.audit.write("approval.link_rejected", reason=type(e).__name__)
             raise _Stop(404, "Not found", "This is not a valid approval link.") from None
+        if claims.get("act") not in (None, *VERDICTS):
+            raise _Stop(404, "Not found", "This is not a valid approval link.")
         g = self.store.get(claims["grant"])
         if g is None:
             raise _Stop(404, "Not found", "This is not a valid approval link.")
@@ -457,6 +574,7 @@ class ApprovalLinks:
             claims["ch"],
             session["sub"] if session else None,
             session["csrf"] if session else None,
+            only=claims.get("act"),
         )
         if self.oidc and session is None:
             login = html.escape(f"{COOKIE_PATH}/{token}/login")
@@ -473,8 +591,11 @@ class ApprovalLinks:
             self.audit.write("approval.link_rejected", reason="cross-origin POST", **seen)
             return _message(403, "Refused", "This form was not sent from the broker's own page.")
         verdict = form.get("decision")
-        if verdict not in ("approve", "deny"):
+        if verdict not in VERDICTS:
             return _message(400, "Bad request", "Choose Approve or Deny on the request page.")
+        if claims.get("act") not in (None, verdict):
+            # The link behind the Approve button cannot deny, and the other way round. Nothing is consumed.
+            return _message(400, "Bad request", f"This link can only {claims['act']}.")
         session = self._session(request)
         if self.cfg.require_sso and session is None:
             self.audit.write("approval.link_rejected", reason="not signed in", **seen)
@@ -566,6 +687,192 @@ class ApprovalLinks:
         resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
         return resp
 
+    # -- button presses delivered by the chat service --------------------------------------
+
+    def _notifier(self, channel: str, kind: str, mode: str) -> NotifierConfig:
+        n = self.by_channel.get(channel)
+        if n is None or n.kind != kind or n.mode != mode:
+            raise _Stop(404, "Not found", "No such endpoint.")
+        return n
+
+    def _ask(self, g) -> Ask:
+        action, _, resource = g.scope.partition(":")
+        return Ask(g.id, g.agent, action, resource, g.ttl, g.approve_by, g.justification)
+
+    def _press(self, g, verdict: str, who: str, user: str, n: NotifierConfig, once: str, **extra) -> str:
+        """Decide after a button press from a known person. Returns the text to show them."""
+        seen = {"grant": g.id, "channel": n.name, "user": user, **extra}
+        window = max((g.approve_by or self.clock()) - self.clock(), 0) + 3600
+        if not self.store.use_nonce(once, window):
+            self.audit.write("approval.button_replayed", by=who, **seen)
+            return "Already decided from this message."
+        try:
+            self.decide(g.id, verdict, who, "", via=f"{n.mode}:{n.name}", auth=n.kind, user=user, **extra)
+        except HTTPException as e:
+            return f"Nothing was changed: {e.detail}."
+        return f"{'Approved' if verdict == 'approve' else 'Denied'} by {who}."
+
+    def telegram_update(self, channel: str, headers, body: bytes):
+        """POST /approve/telegram/{channel}/webhook. Telegram signs nothing; the secret token set with
+        setWebhook comes back in a header, and only Telegram and the operator know it."""
+        n = self._notifier(channel, "telegram", "callback")
+        expected = self.env.get(n.verify_env, "")
+        got = headers.get("x-telegram-bot-api-secret-token", "")
+        if not expected or not hmac.compare_digest(got.encode(), expected.encode()):
+            self.audit.write("approval.button_rejected", channel=channel, reason="webhook secret token mismatch")
+            return Response(status_code=401)
+        try:
+            update = json.loads(body)
+        except ValueError:
+            update = None
+        cq = update.get("callback_query") if isinstance(update, dict) else None
+        if not isinstance(cq, dict):
+            return JSONResponse({})  # not a button press; acknowledged so Telegram does not resend it
+        token = notify.bot_token(n, self.env)
+
+        def answer(text: str) -> None:
+            try:
+                notify.telegram_call(
+                    self.http,
+                    token,
+                    "answerCallbackQuery",
+                    {"callback_query_id": str(cq.get("id"))[:64], "text": text[:200]},
+                )
+            except NotifyError as e:
+                log.warning("telegram answerCallbackQuery failed: %s", e)
+
+        data = str(cq.get("data", ""))
+        verdict = {"a": "approve", "d": "deny"}.get(data[:1])
+        parts = data.split("|")
+        msg = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+        chat = str((msg.get("chat") or {}).get("id", ""))
+        user = str((cq.get("from") or {}).get("id", ""))
+        if (
+            verdict is None
+            or len(parts) != 3
+            or not hmac.compare_digest(data.encode(), self.callback_data(verdict, parts[1], channel).encode())
+        ):
+            self.audit.write("approval.button_rejected", channel=channel, user=user[:32], reason="bad callback data")
+            answer("This button is not valid.")
+            return JSONResponse({})
+        if chat != n.chat_id:
+            self.audit.write(
+                "approval.button_rejected", channel=channel, user=user[:32], reason="pressed in another chat"
+            )
+            answer("This button is not valid here.")
+            return JSONResponse({})
+        g = self.store.get(parts[1])
+        who = self.chat_users.get(("telegram", user))
+        if g is None:
+            answer("No such request.")
+            return JSONResponse({})
+        if who is None:
+            self.audit.write(
+                "approval.button_denied", grant=g.id, channel=channel, user=user[:32], reason="not an approver"
+            )
+            answer("You are not an approver on this broker.")
+            return JSONResponse({})
+        text = self._press(g, verdict, who, user, n, f"telegram-callback:{g.id}:{channel}")
+        answer(text)
+        try:  # remove the buttons and say what happened; a failure here changes nothing
+            original = notify.telegram_payload(n.chat_id, self._ask(g), Buttons("", ""), "callback")["text"]
+            notify.telegram_call(
+                self.http,
+                token,
+                "editMessageText",
+                {
+                    "chat_id": n.chat_id,
+                    "message_id": msg.get("message_id"),
+                    "text": original + "\n\n<b>" + html.escape(text) + "</b>",
+                    "parse_mode": "HTML",
+                    "link_preview_options": {"is_disabled": True},
+                },
+            )
+        except NotifyError as e:
+            log.warning("telegram editMessageText failed: %s", e)
+        return JSONResponse({})
+
+    def slack_interaction(self, channel: str, headers, body: bytes):
+        """POST /approve/slack/{channel}/interactive, signed by Slack with the app's signing secret."""
+        n = self._notifier(channel, "slack", "interactive")
+        secret = self.env.get(n.verify_env, "")
+        ts = headers.get("x-slack-request-timestamp", "")
+        sig = headers.get("x-slack-signature", "")
+        try:
+            fresh = abs(self.clock() - int(ts)) <= SLACK_SKEW
+        except ValueError:
+            fresh = False
+        want = "v0=" + hmac.new(secret.encode(), b"v0:" + ts.encode() + b":" + body, hashlib.sha256).hexdigest()
+        if not secret or not fresh or not hmac.compare_digest(sig.encode(), want.encode()):
+            reason = "stale or missing timestamp" if secret and not fresh else "signature mismatch"
+            self.audit.write("approval.button_rejected", channel=channel, reason=reason)
+            return Response(status_code=401)
+        try:
+            fields = parse_qs(body.decode("utf-8"), max_num_fields=5)
+            payload = json.loads(fields["payload"][0])
+            action = payload["actions"][0]
+            user = str(payload["user"]["id"])
+            team = str((payload.get("team") or {}).get("id", ""))
+            response_url = str(payload.get("response_url", ""))
+            action_id, value = str(action["action_id"]), str(action["value"])
+        except (KeyError, IndexError, TypeError, ValueError, UnicodeDecodeError):
+            return Response(status_code=200)  # well signed but not a button press we sent; nothing to do
+        verdict = {v: k for k, v in notify.SLACK_ACTIONS.items()}.get(action_id)
+
+        def reply(text: str, replace: bool, ask: Ask | None = None) -> None:
+            u = urlsplit(response_url)
+            if u.scheme != "https" or u.hostname != "hooks.slack.com":  # never post anywhere else
+                return
+            msg: dict = {"replace_original": replace, "text": text}
+            if ask is not None:
+                msg["text"] = notify.slack_text(ask) + "\n*" + notify.slack_escape(text, 200) + "*"
+            else:
+                msg["response_type"] = "ephemeral"
+            try:
+                self.http.post(response_url, json=msg)
+            except Exception as e:  # noqa: BLE001
+                log.warning("slack response_url failed (%s)", type(e).__name__)
+
+        try:
+            claims = self.signer.verify(LINK_AUD, value, require=("grant", "ch", "jti", "act"))
+        except jwt.InvalidTokenError as e:
+            claims = None
+            why = type(e).__name__
+        if claims is None or verdict is None or claims["ch"] != channel or claims["act"] != verdict:
+            why = why if claims is None else "button does not match its token"
+            self.audit.write("approval.button_rejected", channel=channel, user=user[:32], reason=why)
+            reply(
+                "This button no longer works." if why == "ExpiredSignatureError" else "This button is not valid.", False
+            )
+            return Response(status_code=200)
+        g = self.store.get(claims["grant"])
+        who = self.chat_users.get(("slack", user))
+        if g is None:
+            return Response(status_code=200)
+        if who is None:
+            self.audit.write(
+                "approval.button_denied",
+                grant=g.id,
+                channel=channel,
+                user=user[:32],
+                team=team[:32],
+                reason="not an approver",
+            )
+            reply("You are not an approver on this broker.", False)
+            return Response(status_code=200)
+        text = self._press(g, verdict, who, user, n, f"approval-link:{claims['jti']}", link=claims["jti"])
+        reply(text, True, self._ask(g))
+        return Response(status_code=200)
+
+
+async def _read_body(request: Request) -> bytes:
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_CALLBACK:
+            raise _Stop(413, "Bad request", "Too large.")
+    return body
+
 
 async def _read_form(request: Request) -> dict[str, str]:
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
@@ -593,7 +900,8 @@ def install(app, policy, store, audit, jwt_backend, decide, clock, run_async, ht
         import httpx2
 
         http = httpx2.Client(timeout=5.0, follow_redirects=False)
-    for name in [n.secret_env for n in cfg.notifiers] + ([cfg.sso.client_secret_env] if cfg.sso else []):
+    names = [n.secret_env for n in cfg.notifiers] + [n.verify_env for n in cfg.notifiers if n.verify_env]
+    for name in names + ([cfg.sso.client_secret_env] if cfg.sso else []):
         if name and not env.get(name):
             log.warning("approvals: environment variable %s is not set", name)
     links = ApprovalLinks(
@@ -607,6 +915,22 @@ def install(app, policy, store, audit, jwt_backend, decide, clock, run_async, ht
             return fn(*args)
         except _Stop as s:
             return s.response
+
+    @app.post(COOKIE_PATH + "/telegram/{channel}/webhook", include_in_schema=False)
+    async def approval_telegram_webhook(channel: str, request: Request):
+        try:
+            body = await _read_body(request)
+        except _Stop as s:
+            return s.response
+        return await run_in_threadpool(guarded, links.telegram_update, channel, request.headers, body)
+
+    @app.post(COOKIE_PATH + "/slack/{channel}/interactive", include_in_schema=False)
+    async def approval_slack_interactive(channel: str, request: Request):
+        try:
+            body = await _read_body(request)
+        except _Stop as s:
+            return s.response
+        return await run_in_threadpool(guarded, links.slack_interaction, channel, request.headers, body)
 
     # Registered before /approve/{token} so "sso" is never read as a token.
     @app.get(f"{COOKIE_PATH}/sso/callback", include_in_schema=False)
