@@ -29,6 +29,7 @@ from .audit_export import exporter_from_env
 from .auth import AuthError, AwsIamVerifier, OidcVerifier
 from .backends.jwt_backend import JwtBackend
 from .backends.sts_backend import StsBackend
+from .dbcreds import credentials_from_env
 from .envconfig import load_policy, signing_key_pem
 from .policy import Policy, evaluate
 from .scope import ScopeError, parse
@@ -334,6 +335,8 @@ def app_from_env() -> FastAPI:
     The policy comes from the file ACB_POLICY or the text ACB_POLICY_YAML; the signing key
     from the file ACB_SIGNING_KEY or the text ACB_SIGNING_KEY_PEM (see envconfig.py).
     ACB_AUDIT_EXPORT_BUCKET turns on the audit head export (see audit_export.py).
+    ACB_DATABASE_CREDENTIALS names a Secrets Manager secret holding the database user and
+    password (an RDS-managed secret); they are read per new connection (see dbcreds.py).
     """
     logging.basicConfig(level=os.environ.get("ACB_LOG_LEVEL", "INFO"))
     data = Path(os.environ.get("ACB_DATA_DIR", "data"))
@@ -346,7 +349,10 @@ def app_from_env() -> FastAPI:
     else:
         log.warning("no signing key set (ACB_SIGNING_KEY or ACB_SIGNING_KEY_PEM): using an ephemeral key")
         jb = JwtBackend.generate()
-    store = open_store(db_url) if db_url else SqliteStore(str(data / "grants.db"))
+    creds = credentials_from_env(os.environ, policy.sts_region)
+    if creds is not None and not db_url:
+        raise ValueError("ACB_DATABASE_CREDENTIALS is set but ACB_DATABASE_URL is not")
+    store = open_store(db_url, credentials=creds) if db_url else SqliteStore(str(data / "grants.db"))
     audit = PostgresAuditLog(store.pool) if isinstance(store, PostgresStore) else AuditLog(data / "audit.jsonl")
     sts = None
     if policy.sts_role_arn:

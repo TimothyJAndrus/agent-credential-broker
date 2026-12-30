@@ -2,17 +2,22 @@
 # Remove everything scripts/deploy_ecs.sh created.
 #
 #   scripts/teardown_ecs.sh [--profile P] [--region us-west-2] [--stack acb-ecs]
-#                           [--sts-stack acb-sts] [--repo acb] [--keep-repo]
+#                           [--sts-stack acb-sts] [--repo acb] [--keep-repo] [--keep-db-snapshot]
 #
 # In order. Every step checks first, so the script can be run again after a failure.
 #   1. puts the sts stack's ExtraBrokerPrincipalArn back to empty (the task role leaves the
 #      ceiling role's trust policy)
-#   2. deletes the service stack (the audit bucket is retained by the template)
-#   3. empties the audit bucket, including locked versions, using governance bypass, and
+#   2. deletes the service stack (the audit bucket is retained by the template, and the
+#      database leaves a final snapshot). Refuses if the database has deletion protection on.
+#   3. deletes that final snapshot (found by its acb-stack tag), unless --keep-db-snapshot
+#   4. empties the audit bucket, including locked versions, using governance bypass, and
 #      deletes it
-#   4. deletes the signing-key secret, the SSM policy parameter and the ECR repository
+#   5. deletes the signing-key secret, the SSM policy parameter and the ECR repository
 #
-# Step 3 needs s3:BypassGovernanceRetention and only works for GOVERNANCE-mode objects.
+# The snapshot holds the grants and the audit chain. Keep it (--keep-db-snapshot) if you may
+# need them; it costs about $0.095 per GB-month.
+#
+# Step 4 needs s3:BypassGovernanceRetention and only works for GOVERNANCE-mode objects.
 # COMPLIANCE-mode objects cannot be removed by anyone, including the root user, until their
 # retention expires. If any are present the bucket is left in place and the script says so.
 set -euo pipefail
@@ -23,6 +28,7 @@ STACK="acb-ecs"
 STS_STACK="acb-sts"
 REPO="acb"
 KEEP_REPO=0
+KEEP_SNAPSHOT=0
 
 usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; }
 while [[ $# -gt 0 ]]; do
@@ -33,6 +39,7 @@ while [[ $# -gt 0 ]]; do
     --sts-stack) STS_STACK="$2"; shift 2 ;;
     --repo) REPO="$2"; shift 2 ;;
     --keep-repo) KEEP_REPO=1; shift ;;
+    --keep-db-snapshot) KEEP_SNAPSHOT=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -54,7 +61,7 @@ say "account ${ACCOUNT}, region ${REGION}, stack ${STACK}"
 
 stack_exists() { aws cloudformation describe-stacks --stack-name "$1" >/dev/null 2>&1; }
 
-say "1/4 trust: remove the task role from ${STS_STACK}"
+say "1/5 trust: remove the task role from ${STS_STACK}"
 if stack_exists "$STS_STACK"; then
   EXTRA="$(aws cloudformation describe-stacks --stack-name "$STS_STACK" \
     --query "Stacks[0].Parameters[?ParameterKey=='ExtraBrokerPrincipalArn'].ParameterValue | [0]" --output text)"
@@ -70,8 +77,20 @@ else
   echo "stack ${STS_STACK} not found; nothing to restore"
 fi
 
-say "2/4 stack ${STACK}"
+say "2/5 stack ${STACK}"
 if stack_exists "$STACK"; then
+  DB_ID="$(aws cloudformation describe-stack-resource --stack-name "$STACK" --logical-resource-id Database \
+    --query StackResourceDetail.PhysicalResourceId --output text 2>/dev/null || true)"
+  if [[ -n "$DB_ID" && "$DB_ID" != "None" ]]; then
+    PROTECTED="$(aws rds describe-db-instances --db-instance-identifier "$DB_ID" \
+      --query 'DBInstances[0].DeletionProtection' --output text 2>/dev/null || true)"
+    if [[ "$PROTECTED" == "True" ]]; then
+      echo "NOT deleted: database ${DB_ID} has deletion protection on (DatabaseDeletionProtection=true)."
+      echo "  It holds the grants and the audit chain. If you mean it, redeploy with"
+      echo "  DatabaseDeletionProtection=false, then run this script again."
+      exit 4
+    fi
+  fi
   aws cloudformation delete-stack --stack-name "$STACK"
   aws cloudformation wait stack-delete-complete --stack-name "$STACK"
   echo "deleted"
@@ -79,7 +98,23 @@ else
   echo "already gone"
 fi
 
-say "3/4 audit bucket ${BUCKET}"
+say "3/5 database snapshot"
+# The backticks below are JMESPath literals, not shell.
+# shellcheck disable=SC2016
+SNAP_QUERY="DBSnapshots[?TagList[?Key=='acb-stack' && Value=='${STACK}']].DBSnapshotIdentifier"
+SNAPSHOTS="$(aws rds describe-db-snapshots --snapshot-type manual --query "$SNAP_QUERY" --output text 2>/dev/null || true)"
+if [[ -z "$SNAPSHOTS" || "$SNAPSHOTS" == "None" ]]; then
+  echo "no final snapshot from ${STACK}"
+elif [[ "$KEEP_SNAPSHOT" == 1 ]]; then
+  echo "kept ${SNAPSHOTS} (--keep-db-snapshot)"
+else
+  for SNAP in $SNAPSHOTS; do
+    aws rds delete-db-snapshot --db-snapshot-identifier "$SNAP" >/dev/null
+    echo "deleted snapshot ${SNAP}"
+  done
+fi
+
+say "4/5 audit bucket ${BUCKET}"
 if aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
   # The backticks below are JMESPath literals, not shell.
   # shellcheck disable=SC2016
@@ -115,7 +150,7 @@ else
   echo "already gone"
 fi
 
-say "4/4 secret, parameter, repository"
+say "5/5 secret, parameter, repository"
 if aws secretsmanager describe-secret --secret-id "$SECRET_NAME" >/dev/null 2>&1; then
   aws secretsmanager delete-secret --secret-id "$SECRET_NAME" --force-delete-without-recovery >/dev/null
   echo "deleted secret ${SECRET_NAME}"
@@ -138,7 +173,7 @@ else
 fi
 
 if [[ "$LEFT_BEHIND" == 1 ]]; then
-  printf '\nDone, except the audit bucket %s (see step 3).\n' "$BUCKET"
+  printf '\nDone, except the audit bucket %s (see step 4).\n' "$BUCKET"
   exit 3
 fi
 printf '\nDone. Nothing from %s is left.\n' "$STACK"
