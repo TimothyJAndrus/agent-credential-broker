@@ -68,6 +68,7 @@ class FakeIdp:
         self.token_requests: list[httpx2.Request] = []
         self.break_token: str | None = None  # see id_token() for the ways a token can be wrong
         self.discovery_override: dict = {}
+        self.reuse_codes = False  # a provider that (wrongly) lets a code be redeemed twice
 
     def discovery(self) -> dict:
         return {
@@ -134,7 +135,8 @@ class FakeIdp:
             basic = "Basic " + base64.b64encode(f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
             if request.headers.get("authorization") != basic:
                 return httpx2.Response(401, json={"error": "invalid_client"})
-            entry = self.codes.pop(form.get("code", ""), None)  # a code works once
+            code = form.get("code", "")
+            entry = self.codes.get(code) if self.reuse_codes else self.codes.pop(code, None)  # a code works once
             if entry is None or form.get("grant_type") != "authorization_code":
                 return httpx2.Response(400, json={"error": "invalid_grant"})
             if form.get("redirect_uri") != f"{PUBLIC}/approve/sso/callback" or form.get("client_id") != CLIENT_ID:

@@ -42,7 +42,7 @@ from starlette.concurrency import run_in_threadpool
 from . import notify
 from .backends.jwt_backend import ISSUER
 from .notify import Ask, NotifierConfig, NotifyError
-from .sso import MATCH_CLAIMS, OidcClient, SsoConfig, SsoError, match_approver
+from .sso import MATCH_CLAIMS, OidcClient, SsoConfig, SsoError, loopback_http, match_approver
 
 log = logging.getLogger("acb.approvals")
 
@@ -59,6 +59,8 @@ _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _PUBLIC_URL = re.compile(r"^(https?)://([A-Za-z0-9.-]+)(:\d{1,5})?$")
 _CHANNEL = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _CHAT_ID = re.compile(r"^(-?\d{1,20}|@[A-Za-z0-9_]{1,64})$")
+# A claim name: "groups", "roles", or a namespaced one such as "https://example.com/groups" (Auth0).
+_CLAIM_NAME = re.compile(r"^[A-Za-z0-9_:/.-]{1,200}$")
 # Keys that would hold a secret itself. The policy file only ever names an environment variable.
 _SECRET_KEYS = ("bot_token", "token", "webhook_url", "webhook", "client_secret", "secret")
 
@@ -138,9 +140,24 @@ def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) ->
         s = raw["sso"]
         if not isinstance(s, dict):
             raise ApprovalConfigError("approvals.sso must be a mapping")
+        unknown = set(s) - {
+            "issuer",
+            "client_id",
+            "client_secret_env",
+            "scopes",
+            "session_seconds",
+            "groups_claim",
+            *_SECRET_KEYS,  # reported by _env_name below, with the right message
+        }
+        if unknown:
+            raise ApprovalConfigError(f"approvals.sso: unknown key(s) {sorted(unknown)}")
         issuer, client_id = s.get("issuer"), s.get("client_id")
-        if not isinstance(issuer, str) or not issuer.startswith("https://"):
-            raise ApprovalConfigError("approvals.sso.issuer must be an https URL")
+        if not isinstance(issuer, str) or not (issuer.startswith("https://") or loopback_http(issuer)):
+            raise ApprovalConfigError(
+                "approvals.sso.issuer must be an https URL (plain http only for a provider on a loopback address)"
+            )
+        if loopback_http(issuer):
+            warnings.append("approvals.sso.issuer is plain http on a loopback address: for development and tests only")
         if not isinstance(client_id, str) or not client_id:
             raise ApprovalConfigError("approvals.sso.client_id is required")
         scopes = s.get("scopes", ["openid", "email"])
@@ -149,8 +166,11 @@ def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) ->
         session = s.get("session_seconds", 600)
         if not isinstance(session, int) or not 60 <= session <= 3600:
             raise ApprovalConfigError("approvals.sso.session_seconds must be between 60 and 3600")
+        groups_claim = s.get("groups_claim", "groups")
+        if not isinstance(groups_claim, str) or not _CLAIM_NAME.match(groups_claim):
+            raise ApprovalConfigError("approvals.sso.groups_claim must be a claim name such as groups")
         secret_env = _env_name(s, "client_secret_env", "approvals.sso", required=False)
-        sso = SsoConfig(issuer, client_id, secret_env, tuple(scopes), session)
+        sso = SsoConfig(issuer, client_id, secret_env, tuple(scopes), session, groups_claim)
         if plain_http:
             raise ApprovalConfigError("approvals.public_url must be https when approvals.sso is set")
         for agent, rule in oidc_rules:
@@ -170,6 +190,8 @@ def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) ->
         claim, value = next(iter(ident.items()))
         if not isinstance(value, str) or not value or "*" in value:
             raise ApprovalConfigError(f"approvers.{name}.sso.{claim} must be an exact, non-empty string")
+        if claim == "group" and value.strip() != value:
+            raise ApprovalConfigError(f"approvers.{name}.sso.group must not start or end with a space")
         if any((claim, value) == (c, v) for _, c, v in identities):
             raise ApprovalConfigError(f"approvers.{name}.sso: that identity is already mapped to another approver")
         identities.append((str(name), claim, value))
@@ -463,15 +485,18 @@ class ApprovalLinks:
                 self.audit.write("approval.link_rejected", reason="CSRF token mismatch", by=session["sub"], **seen)
                 return _message(403, "Refused", "This form was not sent from the broker's own page.")
             who, how = session["sub"], "sso"
+            person = {"user": session["user"]} if isinstance(session.get("user"), str) and session["user"] else {}
         else:
             # No sign-in configured: possession of the link is the authority, and the record says so.
-            who, how = f"link:{channel}", "link"
+            who, how, person = f"link:{channel}", "link", {}
         # Consume the link before deciding. The insert is atomic, so of two simultaneous POSTs one loses here.
         if not self.store.use_nonce(f"approval-link:{jti}", max(claims["exp"] - self.clock(), 0) + 3600):
             self.audit.write("approval.link_replayed", by=who, **seen)
             return _message(410, "Link already used", "This link has been used. It works once.")
         try:
-            self.decide(g.id, verdict, who, form.get("note", "")[:500], via=f"link:{channel}", link=jti, auth=how)
+            self.decide(
+                g.id, verdict, who, form.get("note", "")[:500], via=f"link:{channel}", link=jti, auth=how, **person
+            )
         except HTTPException as e:
             status = e.status_code if e.status_code in (404, 410) else 410
             return _message(status, "Not decided", f"Nothing was changed: {e.detail}.")
@@ -507,6 +532,11 @@ class ApprovalLinks:
                 raise SsoError("state mismatch: this answer does not belong to the sign-in this browser started")
             if q.get("error") or not q.get("code"):
                 raise SsoError("the provider did not complete the sign-in")
+            # One sign-in, one callback. The state (and so the nonce derived from it) is spent here,
+            # before the code is redeemed, so a replayed callback fails even at a provider that
+            # would accept a code twice, and a replayed ID token never meets a live nonce.
+            if not self.store.use_nonce(f"sso-state:{state}", FLOW_SECONDS + 60):
+                raise SsoError("this sign-in has already been completed; open the approval link again")
             # The verifier and nonce are recomputed from the state in the signed cookie; neither is
             # taken from the request, so a code obtained in another sign-in cannot be finished here.
             claims = self.oidc.exchange(
@@ -517,8 +547,10 @@ class ApprovalLinks:
             resp = _message(403, "Sign-in failed", str(e))
             resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
             return resp
-        name = match_approver(claims, self.cfg.sso_approvers)
+        name = match_approver(claims, self.cfg.sso_approvers, self.oidc.cfg.groups_claim)
         ident = {k: str(claims[k])[:200] for k in ("sub", "email") if claims.get(k) is not None}
+        # The person behind the approver name, for the decision record. Only a verified address names them.
+        user = ident["email"] if "email" in ident and claims.get("email_verified") is True else ident.get("sub", "")
         if name is None:
             self.audit.write("approval.sso_denied", reason="signed-in user is not an approver", **ident)
             resp = _message(403, "Not an approver", "You are signed in, but the policy does not list you.")
@@ -529,7 +561,7 @@ class ApprovalLinks:
         resp = RedirectResponse(f"{self.cfg.public_url}{COOKIE_PATH}/{flow['link']}", status_code=303)
         resp.headers["Cache-Control"] = "no-store"
         ttl = self.oidc.cfg.session_seconds
-        session = self.signer.sign(SESSION_AUD, self.clock() + ttl, sub=name, csrf=secrets.token_urlsafe(24))
+        session = self.signer.sign(SESSION_AUD, self.clock() + ttl, sub=name, user=user, csrf=secrets.token_urlsafe(24))
         self._cookie(resp, SESSION_COOKIE, session, ttl)
         resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
         return resp

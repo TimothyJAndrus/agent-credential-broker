@@ -9,7 +9,13 @@ client secret) for an ID token over a back channel, and checks the ID token's si
 against the provider's JWKS, plus ``iss``, ``aud``, ``exp`` and ``nonce``.
 
 A signed-in user is an approver only if a policy entry matches a claim exactly:
-``email`` (and the provider must say ``email_verified: true``) or ``sub``.
+``email`` (and the provider must say ``email_verified: true``), ``sub``, or ``group``
+(one exact entry in the provider's groups claim, ``groups`` unless configured). A person
+listed by ``email`` or ``sub`` is matched before any group, so they keep their own name.
+
+The issuer must be https. The one exception is an issuer on a loopback address over
+plain http (a provider running on this machine for development and tests); then every
+endpoint in its discovery document must be on that same origin.
 
 The client secret is read from the environment variable the policy names. It is sent to
 the provider's token endpoint and appears nowhere else.
@@ -20,15 +26,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import jwt
 
 ID_TOKEN_ALGS = ("RS256", "ES256", "EdDSA")
-MATCH_CLAIMS = ("email", "sub")
+MATCH_CLAIMS = ("email", "sub", "group")
 SKEW = 60  # seconds of clock difference tolerated between the provider and the broker
 
 
@@ -43,15 +50,40 @@ class SsoConfig:
     client_secret_env: str = ""  # NAME of an env var; empty for a public client (PKCE only)
     scopes: tuple[str, ...] = ("openid", "email")
     session_seconds: int = 600
+    groups_claim: str = "groups"  # where ``group`` identities are looked up in the ID token
+
+
+def origin(url: str) -> str:
+    u = urlsplit(url)
+    return f"{u.scheme}://{u.netloc}".lower()
+
+
+def loopback_http(url: str) -> bool:
+    """True for http://localhost or an http URL on a loopback IP: a provider on this machine."""
+    u = urlsplit(url)
+    host = u.hostname or ""
+    if u.scheme != "http" or not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def pkce_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
 
 
-def match_approver(claims: Mapping, identities) -> str | None:
-    """``identities`` is ((approver, claim, value), ...). Exact, case-sensitive match only."""
+def match_approver(claims: Mapping, identities, groups_claim: str = "groups") -> str | None:
+    """``identities`` is ((approver, claim, value), ...). Exact, case-sensitive match only.
+
+    People named by ``email`` or ``sub`` are tried first, then groups, in policy order.
+    """
     for name, claim, value in identities:
+        if claim == "group":
+            continue
         got = claims.get(claim)
         if not isinstance(got, str) or not hmac.compare_digest(got.encode(), value.encode()):
             continue
@@ -59,6 +91,15 @@ def match_approver(claims: Mapping, identities) -> str | None:
         if claim == "email" and claims.get("email_verified") is not True:
             continue
         return name
+    groups = claims.get(groups_claim)
+    # A single string is not accepted as a one-item list: a provider that sends one has a
+    # different claim shape from the one the policy was written for, so fail closed.
+    if not isinstance(groups, list):
+        return None
+    member = {g for g in groups if isinstance(g, str)}
+    for name, claim, value in identities:
+        if claim == "group" and value in member:
+            return name
     return None
 
 
@@ -94,8 +135,14 @@ class OidcClient:
         doc = self._json("discovery document", self.cfg.issuer.rstrip("/") + "/.well-known/openid-configuration")
         if doc.get("issuer") != self.cfg.issuer:
             raise SsoError("the discovery document names a different issuer")
+        local = loopback_http(self.cfg.issuer)
         for k in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-            if not str(doc.get(k, "")).startswith("https://"):
+            v = str(doc.get(k, ""))
+            if local:
+                # A development provider on this machine: plain http, but only to the issuer's own origin.
+                if origin(v) != origin(self.cfg.issuer) or not v.startswith("http://"):
+                    raise SsoError(f"the provider's {k} must be on the issuer's own origin")
+            elif not v.startswith("https://"):
                 raise SsoError(f"the provider's {k} must be https")
         self._conf = (now, doc)
         return doc
