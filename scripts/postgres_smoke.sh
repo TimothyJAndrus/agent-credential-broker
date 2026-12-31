@@ -37,9 +37,11 @@ unset PYTHONPATH PYTHONHOME
 
 RUN="acb-pgsmoke-$$"
 NET="$RUN-net"
+TLS_DIR="$(mktemp -d)"
 cleanup() {
   docker rm -fv "$RUN-a" "$RUN-b" "$RUN-c" "$RUN-pg" "$RUN-sm" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -rf -- "$TLS_DIR"
 }
 trap cleanup EXIT
 
@@ -60,11 +62,17 @@ print(K.generate().private_bytes(s.Encoding.PEM, s.PrivateFormat.PKCS8, s.NoEncr
 # policy.example.yaml with this run's agent key and an approver key added.
 POLICY="$(sed -E "s/^(    key_sha256: )[0-9a-f]{64}$/\1$(sha "$API_KEY")/; s/^(  tim: \{key_sha256: )[0-9a-f]{64}\}$/\1$(sha "$APPROVER_KEY")}/" policy.example.yaml)"
 
-echo "== PostgreSQL 17 with TLS (the Debian image's snakeoil certificate)"
+echo "== PostgreSQL 17 with TLS"
+openssl req -x509 -nodes -newkey rsa:2048 -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.crt" \
+  -subj '/CN=pg' -days 1 >/dev/null 2>&1
+chmod 755 "$TLS_DIR"
+chmod 600 "$TLS_DIR/server.key"
+chown 999:999 "$TLS_DIR/server.key" "$TLS_DIR/server.crt"
 docker run -d --name "$RUN-pg" --network "$NET" --network-alias pg \
   -e POSTGRES_USER=acb -e POSTGRES_DB=acb -e POSTGRES_PASSWORD="$PG_PASSWORD" \
+  -v "$TLS_DIR:/tls:ro" \
   "$PG_IMAGE" -c ssl=on \
-  -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key >/dev/null
+  -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key >/dev/null
 for _ in $(seq 1 60); do
   docker exec "$RUN-pg" pg_isready -U acb -h 127.0.0.1 >/dev/null 2>&1 && break
   sleep 0.5
@@ -83,7 +91,8 @@ echo "a connection without TLS is refused"
 echo "== Secrets Manager (moto server), holding an RDS-shaped secret"
 docker run -d --name "$RUN-sm" --network "$NET" --network-alias sm -p 127.0.0.1::5000 "$MOTO_IMAGE" >/dev/null
 SM_PORT="$(docker port "$RUN-sm" 5000/tcp | head -n1 | sed 's/.*://')"
-export AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing AWS_REGION=us-west-2
+export AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing
+export AWS_REGION=us-west-2 AWS_DEFAULT_REGION=us-west-2
 for _ in $(seq 1 60); do
   curl -fsS "http://127.0.0.1:${SM_PORT}/moto-api/" >/dev/null 2>&1 && break
   sleep 0.5
@@ -91,7 +100,11 @@ done
 put_secret() {
   SM_URL="http://127.0.0.1:${SM_PORT}" DB_PW="$1" "$PY" -c '
 import json, os, boto3
-sm = boto3.client("secretsmanager", endpoint_url=os.environ["SM_URL"])
+sm = boto3.client(
+    "secretsmanager",
+    endpoint_url=os.environ["SM_URL"],
+    region_name=os.environ["AWS_REGION"],
+)
 value = json.dumps({"username": "acb", "password": os.environ["DB_PW"]})
 try:
     print(sm.create_secret(Name="rds!db-smoke", SecretString=value)["ARN"])

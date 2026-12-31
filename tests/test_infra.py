@@ -207,6 +207,15 @@ def test_scripts_fail_fast_and_never_trace(script):
     assert "set -x" not in text and "xtrace" not in text
 
 
+def test_postgres_smoke_sets_a_region_for_local_secrets_manager():
+    text = (ROOT / "scripts" / "postgres_smoke.sh").read_text()
+    assert "AWS_REGION=us-west-2 AWS_DEFAULT_REGION=us-west-2" in text
+    assert 'region_name=os.environ["AWS_REGION"]' in text
+    assert "openssl req" in text
+    assert 'chmod 755 "$TLS_DIR"' in text
+    assert "ssl_cert_file=/tls/server.crt" in text
+
+
 # ---------- PostgreSQL: state that outlives a task ----------
 
 
