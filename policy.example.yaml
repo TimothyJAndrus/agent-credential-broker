@@ -14,7 +14,9 @@ sts:                             # optional; needed only for rules with backend:
 approvers:
   tim: {key_sha256: 2fd89efd7e2cd87f7f5df2038bf200b0f66e1dd460172a80283b38ada74c25fc}
   # With approvals.sso below, name the approver's identity at the provider. One exact claim: email
-  # (the provider must also send email_verified: true) or sub. key_sha256 is then optional.
+  # (the provider must also send email_verified: true), sub, or group (one entry of the ID token's
+  # groups claim; set approvals.sso.groups_claim if yours has another name). key_sha256 is then optional.
+  # oncall: {sso: {group: acb-approvers}}
   # tim:
   #   key_sha256: 2fd89efd7e2cd87f7f5df2038bf200b0f66e1dd460172a80283b38ada74c25fc
   #   sso: {email: tim@example.com}

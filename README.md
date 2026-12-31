@@ -134,6 +134,7 @@ approvals:
     - {type: slack, webhook_url_env: ACB_SLACK_WEBHOOK_URL}
 approvers:
   tim: {sso: {email: tim@example.com}}         # or {sub: "..."}; key_sha256 is optional once sso is set
+  oncall: {sso: {group: acb-approvers}}        # anyone the provider puts in that group
 ```
 
 **The link.** `{public_url}/approve/{token}`. The token is a JWT signed with the broker's Ed25519 key under its own audience (`acb-approval`), so a credential the broker issued to an agent does not verify as a link, and a link does not verify as a credential. It names the grant, the channel it was sent to and a random id, and it expires when the approval window closes (15 minutes by default). Each channel gets its own link.
@@ -145,23 +146,56 @@ approvers:
 
 **Who decided.** With `require_sso: false`, holding the link is the whole authority: anyone who can read the message can decide, and the broker cannot tell who it was. The audit record then says `by: link:telegram` (or `link:slack`) and `auth: link`. Use this only where everyone in the channel is an approver. The broker logs a warning at start-up in this mode.
 
-With `require_sso: true`, the page shows nothing about the request until the person signs in, and a decision needs a session. Sign-in is the OIDC authorization-code flow with PKCE (S256), `state` and `nonce`. The broker checks the ID token's signature against the provider's JWKS, and `iss`, `aud`, `exp` and `nonce`. A user is an approver only if a policy entry matches a claim exactly: `email` (and the provider must send `email_verified: true`) or `sub`. Anyone else gets `403` and an `approval.sso_denied` audit line. The decision is recorded under the approver's name (`by: tim`, `auth: sso`, `via: link:telegram`). Register `{public_url}/approve/sso/callback` as the redirect URI.
+With `require_sso: true`, the page shows nothing about the request until the person signs in, and a decision needs a session. Sign-in is the OIDC authorization-code flow with PKCE (S256), `state` and `nonce`. The broker checks the ID token's signature against the provider's JWKS, and `iss`, `aud`, `exp` and `nonce`. A user is an approver only if a policy entry matches a claim exactly: `email` (and the provider must send `email_verified: true`), `sub`, or `group`, which must be one entry of the ID token's groups claim (`groups`, or the name in `sso.groups_claim`). A person listed by `email` or `sub` is matched before any group, so they keep their own name. Anyone else gets `403` and an `approval.sso_denied` audit line. The decision is recorded under the approver's name and the person who signed in (`by: oncall`, `user: ola@example.com`, `auth: sso`, `via: link:telegram`). Register `{public_url}/approve/sso/callback` as the redirect URI. Each sign-in's `state` is spent on the first callback, before the code is redeemed, so a replayed callback fails even at a provider that would take a code twice.
 
 The session is a signed cookie: 10 minutes by default (`sso.session_seconds`), `HttpOnly`, `SameSite=Lax`, scoped to `/approve`, and `Secure` when `public_url` is https. A decision also needs a CSRF token from the page and is refused when the `Origin` header names another site. The callback redirects only to the approval page named in a cookie the broker signed, never to anything in the request.
 
 `require_sso` governs links. An approver who still has a `key_sha256` can use the API-key endpoints as before; remove the key to make SSO the only way in.
 
+**Identity providers.** Any OpenID Connect provider with a discovery document works. The issuer must be https; the one exception is a provider on a loopback address (`http://127.0.0.1:5556/dex`), for development and tests, and then every endpoint it advertises must be on that same origin.
+
+| Provider | `issuer` | Register | Who to list |
+|---|---|---|---|
+| Google | `https://accounts.google.com` | A "Web application" OAuth client with the redirect URI | `email` (Google sends `email_verified`) or `sub`. Google ID tokens carry no groups. |
+| Okta | `https://<your-domain>.okta.com/oauth2/default` (a custom authorization server), or `https://<your-domain>.okta.com` (the org server) | An OIDC "Web Application" with the redirect URI and the authorization-code grant | `email`, `sub`, or `group`: add a `groups` claim to the ID token (the app's Sign On tab for the org server, Claims for a custom one) with a filter for the groups you need, and add `groups` to `sso.scopes` if the claim is tied to that scope. |
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` | An app registration (Web platform) with the redirect URI and a client secret | `sub` or `group`. Entra does not send `email_verified`, so `email` never matches. `sub` is per application: sign in once and read it from the `approval.sso_denied` audit line. "Add groups claim" under Token configuration emits group **object ids**, so list the id, not the name. |
+| Dex, Keycloak, Authentik | The provider's issuer URL | A confidential client with the redirect URI | Any of the three. Dex needs `groups` in `sso.scopes` to send groups. |
+
+```yaml
+  sso:
+    issuer: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0
+    client_id: 11111111-1111-1111-1111-111111111111
+    client_secret_env: ACB_OIDC_CLIENT_SECRET
+    scopes: [openid, email]
+    groups_claim: groups        # default; Auth0-style namespaced claims (https://example.com/groups) work too
+```
+
+Things a provider can do that the broker refuses rather than guess: a multi-tenant issuer such as Entra's `common` endpoint (the discovery document names a templated issuer, which does not match), a groups claim that is a string rather than a list, and Entra's "groups overage" (more than 200 groups, sent as a link instead of a list). Each of these is a failed match, never a pass.
+
 **Notifications.** Telegram uses the Bot API `sendMessage`; Slack uses an incoming webhook. The policy names the environment variable holding the bot token or webhook URL. A secret written into the policy file is refused at load, and the error does not repeat it. Both secrets travel inside the request URL, so failures are recorded as an exception class or HTTP status only, and the broker redacts them from `httpx2`'s request log lines. The justification is attacker-controlled: it is stripped of control and invisible characters, truncated, escaped (`parse_mode: HTML` for Telegram; `&`, `<`, `>` and backticks for Slack) and placed in a code block, so it cannot add a link, a mention or formatting. Telegram refuses inline URL buttons that are not public https, so the link is a button for a public https `public_url` and plain text otherwise (for example `http://127.0.0.1:8000` during development).
+
+**Proven against a real provider.** `ACB_OIDC_LIVE=1 pytest tests/test_oidc_live.py` writes a Dex configuration with a random client secret and random passwords, starts `ghcr.io/dexidp/dex:v2.46.1` on a loopback port, and runs the broker under uvicorn. Every request is real HTTP, and Dex signs the ID tokens with keys it generates at start-up. CI runs it on every push.
+
+| Live test | What it proves |
+|---|---|
+| `real_password_sign_in_then_approve` | Dex's own login form, a real code exchange with PKCE and the client secret, a JWKS-verified ID token, then the decision form with its CSRF token. The audit record has `by: tim`, `user` and the `sub` Dex issued. The link is then dead. |
+| `real_user_who_is_not_listed_is_refused` | A real user with the right password but no policy entry gets `403` and `approval.sso_denied`. |
+| `wrong_password_never_reaches_the_broker` | Dex keeps the user on its form; the broker sees no callback. |
+| `real_group_claim_signs_in_under_the_group_approver` | Dex's groups claim (`authors`) matches a `group:` entry; the decision is recorded under the group's approver name with the person's address. |
+| `real_sub_claim_matches_exactly` | The `sub` Dex issues matches a `sub:` entry; another user of the same provider does not. |
+| `replayed_callback_is_refused_by_the_broker_and_the_provider` | The same callback URL a second time fails. |
+| `real_id_tokens_with_the_wrong_nonce_or_audience_are_refused` | Genuine Dex tokens checked against the wrong nonce, the wrong audience, a broker clock past `exp`, and re-signed with another key under Dex's `kid`: each is refused. A wrong PKCE verifier is refused by Dex. |
+| `real_browser_sign_in_then_approve` | The same flow in headless Chromium, clicking through Dex's pages. Runs when Playwright is installed (it is not in CI). |
 
 If a notification fails, the agent's request still succeeds and the grant stays `pending`. The audit log gets `approval.notify_failed` with the channel and the reason. An approver can still decide with an API key.
 
 **What this does not do.**
 
 - The token is in the URL path. It appears in the broker's access log, in any reverse proxy's log and in browser history. With `require_sso: false`, treat those logs as able to approve until the window closes.
-- It has been tested only against in-process fakes of Telegram, Slack and an OIDC provider. It has not been run against the real services or a real identity provider. The link page (without SSO) was clicked through once by hand in headless Chromium; the sign-in flow has not been driven in a real browser.
+- Sign-in has been run against one real provider: Dex, in Docker, on this machine (`tests/test_oidc_live.py`, below). Google, Okta and Entra ID have not been tried; the table above follows their documentation. Telegram and Slack have been tested against in-process fakes only.
 - No Slack interactive buttons and no Telegram callback buttons: both need the broker to receive and verify callbacks from the service. The message is not edited after a decision.
 - No retry of a failed notification, and no alert beyond the audit line and a log warning. One message goes to each configured channel; there are no per-approver direct messages.
-- No group or role claims, no `acr` / MFA or `max_age` requirement, and no sign-out. A session cannot be revoked before it expires, except by removing the approver from the policy and restarting, or by changing the signing key.
+- No `acr` / MFA or `max_age` requirement, and no sign-out. A session cannot be revoked before it expires, except by removing the approver from the policy and restarting, or by changing the signing key. Group membership is read once, at sign-in.
 - `email` matching is exact and case-sensitive, and `email_verified` must be the boolean `true`. Prefer `sub` with providers that do not verify addresses.
 - No rate limit on `/approve/*`.
 - Links are signed with the broker's signing key. Without `ACB_SIGNING_KEY` the key is ephemeral and links die on restart; several instances must share the key.
@@ -217,6 +251,7 @@ aws cloudformation deploy --stack-name acb-sts --template-file infra/sts-backend
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides BrokerPrincipalArn=$(aws sts get-caller-identity --query Arn --output text)
 ACB_AWS_TESTS=1 pytest tests/test_aws_live.py -s     # 11 live tests, ~6 min (5 of them waiting on DynamoDB)
+ACB_OIDC_LIVE=1 pytest tests/test_oidc_live.py -v    # approver sign-in against Dex in Docker, ~10 s
 python scripts/demo.py --aws            # real credentials, real AccessDenied, real revocation
 
 # As a service
@@ -333,7 +368,7 @@ What's still open:
 - **Over HTTP, the MCP server returns credentials in the tool result**, where the model and its transcript can see them. Keeping them out of context needs the local stdio server.
 - **The stdio MCP server signs in with AWS IAM or an API key.** OIDC works only over HTTP, where the caller's bearer token is passed through.
 - **Without `require_sso`, an approval link is a bearer token.** Whoever can read the chat message, an access log or the browser history can decide until the window closes. The token is in the URL path.
-- **Approver sign-in has only been run against a test identity provider.** No real provider (Google, Okta, Entra) has been tried, and there is no group claim, MFA requirement, sign-out or rate limit on `/approve/*`.
+- **Approver sign-in has been run against one real provider, Dex in Docker.** Google, Okta and Entra ID are documented but not tried. There is no MFA (`acr`) requirement, no sign-out and no rate limit on `/approve/*`.
 - **`require_sso` governs links only.** An approver who keeps an API key can still use the key endpoints.
 
 ## Roadmap

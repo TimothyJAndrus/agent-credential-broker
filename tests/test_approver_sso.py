@@ -445,3 +445,157 @@ def test_policy_rejects_unsafe_sso_settings(tmp_path, approvals, approvers, erro
     with pytest.raises(PolicyError, match=error) as e:
         build(tmp_path, approvals, approvers=approvers)
     assert CLIENT_SECRET not in str(e.value)
+
+
+# ---------- groups, replay, and a provider on this machine ----------
+
+GROUP_APPROVERS = f"""approvers:
+  tim: {{key_sha256: {"a" * 64}, sso: {{email: tim@example.com}}}}
+  oncall: {{sso: {{group: acb-approvers}}}}
+"""
+
+
+def test_group_member_decides_under_the_group_approver_name_and_the_person_is_recorded(tmp_path):
+    env = build(tmp_path, SSO, approvers=GROUP_APPROVERS)
+    env.idp.user = {
+        "sub": "idp-user-ola",
+        "email": "ola@example.com",
+        "email_verified": True,
+        "groups": ["acb-approvers"],
+    }
+    gid, paths = env.pending()
+    assert env.sign_in(link_path=paths["slack"]).status_code == 303
+    page = signed_in_page(env, paths["slack"])
+    assert "Signed in as <strong>oncall</strong>" in page
+    assert decide(env, paths["slack"], csrf=csrf_of(page)).status_code == 200
+    rec = env.records()[-1]
+    assert (rec["event"], rec["by"], rec["user"], rec["auth"]) == ("grant.approved", "oncall", "ola@example.com", "sso")
+
+
+def test_a_person_listed_by_name_keeps_their_name_even_when_also_in_a_group(tmp_path):
+    env = build(tmp_path, SSO, approvers=GROUP_APPROVERS)
+    env.idp.user = {**env.idp.user, "groups": ["acb-approvers"]}
+    gid, paths = env.pending()
+    env.sign_in(link_path=paths["telegram"])
+    assert "Signed in as <strong>tim</strong>" in signed_in_page(env, paths["telegram"])
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [["acb-approvers-old"], ["ACB-APPROVERS"], "acb-approvers", None, [["acb-approvers"]], {"acb-approvers": True}],
+)
+def test_group_match_is_exact_and_needs_a_list(tmp_path, groups):
+    env = build(tmp_path, SSO, approvers=GROUP_APPROVERS)
+    env.idp.user = {"sub": "idp-user-x", "email": "x@example.com", "email_verified": True}
+    if groups is not None:
+        env.idp.user["groups"] = groups
+    gid, paths = env.pending()
+    r = env.sign_in(link_path=paths["telegram"])
+    assert r.status_code == 403 and env.records()[-1]["event"] == "approval.sso_denied"
+    assert env.client.get(paths["telegram"]).status_code == 401 and env.state(gid) == "pending"
+
+
+def test_groups_claim_name_is_configurable(tmp_path):
+    approvals = SSO.replace(
+        "client_secret_env: TEST_OIDC_SECRET", "client_secret_env: TEST_OIDC_SECRET, groups_claim: roles"
+    )
+    env = build(tmp_path, approvals, approvers=GROUP_APPROVERS)
+    env.idp.user = {"sub": "s", "groups": ["acb-approvers"], "roles": ["viewer"]}
+    _, paths = env.pending()
+    assert env.sign_in(link_path=paths["telegram"]).status_code == 403  # "groups" is not the configured claim
+    env.idp.user = {"sub": "s", "roles": ["acb-approvers"]}
+    assert env.sign_in(client=env.new_client(), link_path=paths["telegram"]).status_code == 303
+
+
+def test_match_approver_groups_unit():
+    ids = (("tim", "sub", "u-1"), ("oncall", "group", "g1"), ("leads", "group", "g2"))
+    assert match_approver({"sub": "u-2", "groups": ["g2", "g1"]}, ids) == "oncall"  # policy order, not claim order
+    assert match_approver({"sub": "u-1", "groups": ["g1"]}, ids) == "tim"
+    assert match_approver({"sub": "u-2", "groups": ["g1 "]}, ids) is None
+    assert match_approver({"sub": "u-2", "grp": ["g1"]}, ids, groups_claim="grp") == "oncall"
+    assert match_approver({"sub": "u-2", "groups": ["g1"]}, ids, groups_claim="grp") is None
+
+
+def test_replayed_callback_fails_even_when_the_provider_accepts_a_code_twice(sso):
+    """The broker spends the sign-in's state before redeeming the code, so the nonce it derives is single-use."""
+    sso.idp.reuse_codes = True
+    _, paths = sso.pending()
+    start = sso.client.get(f"{paths['telegram']}/login")
+    back = urlsplit(sso.idp.authorize(start.headers["location"]))
+    flow_cookie = sso.client.cookies.get(FLOW_COOKIE)
+    assert sso.client.get(f"{back.path}?{back.query}").status_code == 303
+    thief = sso.new_client()
+    set_cookie(thief, FLOW_COOKIE, flow_cookie)
+    r = thief.get(f"{back.path}?{back.query}")
+    assert r.status_code == 403 and "already been completed" in r.text
+    assert len(sso.idp.token_requests) == 1  # refused before the code was sent to the provider again
+    assert thief.get(paths["telegram"]).status_code == 401
+
+
+def test_a_failed_sign_in_spends_its_state_too(sso):
+    _, paths = sso.pending()
+    sso.idp.break_token = "aud"
+    start = sso.client.get(f"{paths['telegram']}/login")
+    back = urlsplit(sso.idp.authorize(start.headers["location"]))
+    flow_cookie = sso.client.cookies.get(FLOW_COOKIE)
+    assert sso.client.get(f"{back.path}?{back.query}").status_code == 403
+    sso.idp.break_token = None
+    retry = sso.new_client()
+    set_cookie(retry, FLOW_COOKIE, flow_cookie)
+    assert retry.get(f"{back.path}?{back.query}").status_code == 403
+
+
+def _client_for(issuer, discovery):
+    import httpx2
+
+    from acb.sso import OidcClient, SsoConfig
+
+    http = httpx2.Client(transport=httpx2.MockTransport(lambda req: httpx2.Response(200, json=discovery)))
+    return OidcClient(SsoConfig(issuer, CLIENT_ID), "http://127.0.0.1:8000/approve/sso/callback", http, {})
+
+
+def test_loopback_http_provider_is_allowed_only_on_its_own_origin():
+    from acb.sso import SsoError
+
+    iss = "http://127.0.0.1:5556/dex"
+    good = {
+        "issuer": iss,
+        "authorization_endpoint": f"{iss}/auth",
+        "token_endpoint": f"{iss}/token",
+        "jwks_uri": f"{iss}/keys",
+    }
+    assert _client_for(iss, good).discovery()["token_endpoint"] == f"{iss}/token"
+    for k, v in [
+        ("token_endpoint", "http://evil.example/token"),
+        ("jwks_uri", "http://127.0.0.1:9999/keys"),
+        ("authorization_endpoint", "https://127.0.0.1:5556/dex/auth"),
+    ]:
+        with pytest.raises(SsoError, match="own origin"):
+            _client_for(iss, {**good, k: v}).discovery()
+    # A non-loopback http issuer gets no such exception.
+    remote = {k: v.replace("127.0.0.1:5556", "idp.example") for k, v in good.items()}
+    with pytest.raises(SsoError, match="must be https"):
+        _client_for("http://idp.example/dex", remote).discovery()
+
+
+def test_policy_accepts_a_loopback_http_issuer_with_a_warning(tmp_path):
+    approvals = SSO.replace(ISSUER, "http://127.0.0.1:5556/dex").replace(PUBLIC, "http://127.0.0.1:8000")
+    env = build(tmp_path, approvals, approvers=SSO_APPROVERS, base_url="http://127.0.0.1:8000")
+    assert any("loopback" in w for w in env.policy.warnings)
+
+
+@pytest.mark.parametrize(
+    "approvals,approvers,error",
+    [
+        (SSO.replace(ISSUER, "http://10.0.0.5/dex"), SSO_APPROVERS, "issuer must be an https URL"),
+        (SSO.replace(ISSUER, "http://localhost.evil.example"), SSO_APPROVERS, "issuer must be an https URL"),
+        (SSO.replace("client_id: ", "groups_claim: 'a b', client_id: "), SSO_APPROVERS, "groups_claim"),
+        (SSO.replace("client_id: ", "group_claim: groups, client_id: "), SSO_APPROVERS, "unknown key"),
+        (SSO, "approvers:\n  oncall: {sso: {group: ' admins'}}\n", "space"),
+        (SSO, "approvers:\n  oncall: {sso: {group: ''}}\n", "exact, non-empty"),
+        (SSO, "approvers:\n  a: {sso: {group: g}}\n  b: {sso: {group: g}}\n", "already mapped"),
+    ],
+)
+def test_policy_rejects_bad_group_and_issuer_settings(tmp_path, approvals, approvers, error):
+    with pytest.raises(PolicyError, match=error):
+        build(tmp_path, approvals, approvers=approvers)
