@@ -66,13 +66,19 @@ echo "== PostgreSQL 17 with TLS"
 openssl req -x509 -nodes -newkey rsa:2048 -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.crt" \
   -subj '/CN=pg' -days 1 >/dev/null 2>&1
 chmod 755 "$TLS_DIR"
-chmod 600 "$TLS_DIR/server.key"
-chown 999:999 "$TLS_DIR/server.key" "$TLS_DIR/server.crt"
+chmod 644 "$TLS_DIR/server.key" "$TLS_DIR/server.crt"
+# PostgreSQL wants its key owned by the postgres user with mode 600. A non-root
+# host user can't chown to the container's uid, so the container copies the
+# files in as root before handing off to the image's normal entrypoint.
 docker run -d --name "$RUN-pg" --network "$NET" --network-alias pg \
   -e POSTGRES_USER=acb -e POSTGRES_DB=acb -e POSTGRES_PASSWORD="$PG_PASSWORD" \
-  -v "$TLS_DIR:/tls:ro" \
-  "$PG_IMAGE" -c ssl=on \
-  -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key >/dev/null
+  -v "$TLS_DIR:/tls-src:ro" \
+  --entrypoint sh "$PG_IMAGE" -c '
+    mkdir -p /tls &&
+    install -o postgres -g postgres -m 600 /tls-src/server.key /tls/server.key &&
+    install -o postgres -g postgres -m 644 /tls-src/server.crt /tls/server.crt &&
+    exec docker-entrypoint.sh postgres -c ssl=on \
+      -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key' >/dev/null
 for _ in $(seq 1 60); do
   docker exec "$RUN-pg" pg_isready -U acb -h 127.0.0.1 >/dev/null 2>&1 && break
   sleep 0.5

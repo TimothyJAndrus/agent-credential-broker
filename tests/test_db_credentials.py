@@ -97,6 +97,17 @@ def test_client_error_names_the_secret_and_the_exception_class_only():
     assert PW3 not in str(e.value) and PW3 not in repr(SecretsManagerCredentials(ARN, sm))
 
 
+@pytest.fixture(autouse=True)
+def _no_local_aws_config(tmp_path, monkeypatch):
+    """boto3 resolves credentials when a client is built. Keep the developer's
+    ~/.aws profiles (for example a `login` session needing botocore[crt]) out of it."""
+    for k in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-aws-credentials"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
 def test_env_wiring():
     assert credentials_from_env({}) is None
     c = credentials_from_env({"ACB_DATABASE_CREDENTIALS": ARN, "AWS_REGION": "us-west-2"})
