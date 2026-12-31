@@ -415,15 +415,19 @@ What's still open:
 - **Telegram callback buttons need a bot of their own.** Registering the webhook stops `getUpdates` for that bot. The default URL buttons need neither.
 - **Approver sign-in has been run against one real provider, Dex in Docker.** Google, Okta and Entra ID are documented but not tried. There is no MFA (`acr`) requirement, no sign-out and no rate limit on `/approve/*`.
 - **`require_sso` governs links only.** An approver who keeps an API key can still use the key endpoints.
+- **The database connection is encrypted but does not verify the RDS certificate** (`sslmode=require`, not `verify-full`). It stops passive eavesdropping, not an attacker inside the VPC who can impersonate the database.
+- **A new database connection can fail once for up to 60 seconds after a password rotation**, while the cached secret is still the old one. The next attempt reads the new secret.
+- **Approving from a URL button takes two taps:** the button opens the request page, and a second press decides. Callback mode is one tap but needs a dedicated bot (Telegram) or a public interactivity URL (Slack).
 
 ## Roadmap
 
-The four items this section used to list are done:
+Done so far:
 
 - v0.3: more resource types (DynamoDB items, Secrets Manager secrets, Bedrock model invocations).
 - v0.4: the MCP server.
 - v0.5: approvals by signed, single-use link over Slack and Telegram, with approver SSO; the audit head export to S3 Object Lock; the container image and the ECS template.
+- v0.6: approver sign-in against a real OIDC provider (Dex in Docker), with group claims; PostgreSQL (RDS, managed and rotated secret) in the ECS template so state outlives a task; Approve and Deny buttons in Telegram and Slack in place of a plain link.
 
-Next, in order: approver sign-in against a real identity provider; PostgreSQL in the ECS template so state outlives a task; Slack and Telegram buttons in place of links.
+Next, in order: verify the RDS server certificate on the database connection; an MFA (`acr`) requirement and sign-out for approvers; a live run of the RDS stack in AWS.
 
 MIT licensed.
