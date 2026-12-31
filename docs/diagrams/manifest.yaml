@@ -44,7 +44,7 @@ diagrams:
       - acb/app.py
       - acb/policy.py
       - acb/backends/sts_backend.py
-    verified_commit: "bd540c5fdd24"
+    verified_commit: "c6baf9b27084"
 
   - slug: sequence-approval
     type: sequence
@@ -64,7 +64,7 @@ diagrams:
     sources:
       - acb/store.py
       - acb/app.py
-    verified_commit: "bd540c5fdd24"
+    verified_commit: "c6baf9b27084"
 
   - slug: deployment
     type: deployment
@@ -74,4 +74,5 @@ diagrams:
       - infra/ecs.yaml
       - infra/sts-backend.yaml
       - Dockerfile
-    verified_commit: "bd540c5fdd24"
+      - acb/dbcreds.py
+    verified_commit: "c6baf9b27084"

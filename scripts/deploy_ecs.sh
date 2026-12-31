@@ -4,7 +4,7 @@
 #   scripts/deploy_ecs.sh [--profile P] [--region us-west-2] [--allowed-cidr A.B.C.D/32]
 #                         [--certificate-arn ARN] [--policy FILE] [--stack acb-ecs]
 #                         [--sts-stack acb-sts] [--repo acb] [--retention-mode GOVERNANCE]
-#                         [--retention-days 1]
+#                         [--retention-days 1] [--no-database] [--deletion-protection]
 #
 # What it does, in order. Every step can be run again.
 #   1. creates the ECR repository if it is missing, builds the arm64 image, pushes it
@@ -12,7 +12,8 @@
 #      an existing secret is left as it is
 #   3. stores the policy in SSM Parameter Store (your --policy FILE, or a small demo policy
 #      that lets the identity running this script ask for grants with its IAM signature)
-#   4. deploys infra/ecs.yaml
+#   4. deploys infra/ecs.yaml (with PostgreSQL on RDS unless --no-database; the first deploy
+#      waits about 10 minutes for the database)
 #   5. updates the sts stack so the ceiling role's trust policy admits the new task role
 #   6. prints the stack outputs
 #
@@ -33,6 +34,8 @@ CERT_ARN=""
 POLICY_FILE=""
 RETENTION_MODE="GOVERNANCE"
 RETENTION_DAYS="1"
+CREATE_DATABASE="true"
+DELETION_PROTECTION="false"
 
 usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
 while [[ $# -gt 0 ]]; do
@@ -47,6 +50,8 @@ while [[ $# -gt 0 ]]; do
     --policy) POLICY_FILE="$2"; shift 2 ;;
     --retention-mode) RETENTION_MODE="$2"; shift 2 ;;
     --retention-days) RETENTION_DAYS="$2"; shift 2 ;;
+    --no-database) CREATE_DATABASE="false"; shift ;;
+    --deletion-protection) DELETION_PROTECTION="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -181,6 +186,8 @@ aws cloudformation deploy --stack-name "$STACK" --template-file infra/ecs.yaml \
     "AuditRetentionMode=${RETENTION_MODE}" \
     "AuditRetentionDays=${RETENTION_DAYS}" \
     "ConfigVersion=${POLICY_DIGEST}" \
+    "CreateDatabase=${CREATE_DATABASE}" \
+    "DatabaseDeletionProtection=${DELETION_PROTECTION}" \
     "TestPrincipalArn=${CALLER_IAM_ARN}"
 # The task reads the SSM parameter only when it starts. ConfigVersion carries the policy's
 # digest, so a changed policy changes the task definition and ECS starts a fresh task. An

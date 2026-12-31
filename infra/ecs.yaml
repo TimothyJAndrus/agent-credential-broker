@@ -1,16 +1,26 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   agent-credential-broker on ECS Fargate, sized for a short live test: one ARM64 task
-  (0.25 vCPU, 0.5 GB) in public subnets behind an ALB, no NAT gateway, and an S3 bucket
-  with Object Lock that receives the audit head checkpoints. The audit bucket is retained
-  when the stack is deleted.
+  (0.25 vCPU, 0.5 GB) in public subnets behind an ALB, no NAT gateway, PostgreSQL (RDS,
+  private subnets, RDS-managed credentials in Secrets Manager) holding grants and the audit
+  chain, and an S3 bucket with Object Lock that receives the audit head checkpoints. The
+  audit bucket is retained and the database leaves a final snapshot when the stack is deleted.
 
 Metadata:
   Notes:
     State: >-
-      Grants (SQLite) and the audit log (JSONL) live in the task's ephemeral storage and are
-      lost when the task is replaced. Keep one task. For anything lasting, give the broker
-      PostgreSQL (ACB_DATABASE_URL); this template does not create a database.
+      With CreateDatabase=true (the default) grants, replay nonces and the audit chain live in
+      PostgreSQL and outlive any task, so deployments roll (a new task starts before the old one
+      stops). With CreateDatabase=false they live in the task's ephemeral storage (SQLite and
+      JSONL), are lost when the task is replaced, and only one task may run at a time.
+    Database: >-
+      RDS for PostgreSQL on db.t4g.micro, single-AZ, 20 GB gp3, encrypted with the account's
+      aws/rds key, reachable only from the task's security group, TLS required (rds.force_ssl).
+      The master password is created and rotated by RDS in Secrets Manager; the broker reads it
+      per new connection (ACB_DATABASE_CREDENTIALS), so a rotation needs no restart. Chosen over
+      Aurora Serverless v2 on cost: about $0.016 an hour against $0.06 for Aurora's 0.5 ACU
+      floor (us-west-2 list prices), and the broker's audit export polls the database every
+      interval, so Aurora's scale-to-zero pause would never engage.
     ObjectLock: >-
       GOVERNANCE retention can be bypassed by principals holding s3:BypassGovernanceRetention.
       COMPLIANCE retention cannot be shortened or removed by anyone, including the account
@@ -77,6 +87,47 @@ Parameters:
       Any string. The task reads its policy and signing key only when it starts, so change this
       (scripts/deploy_ecs.sh passes a digest of the policy) to make ECS start a fresh task.
     AllowedPattern: "^[A-Za-z0-9._-]{1,64}$"
+  CreateDatabase:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create PostgreSQL for the broker's state. false = SQLite and JSONL in task storage (lost with the task).
+  DatabaseEngineVersion:
+    Type: String
+    Default: "17.12"
+    AllowedPattern: "^17\\.[0-9]+$"
+    Description: >-
+      PostgreSQL 17 minor version (the parameter group is postgres17; CI tests against 17).
+      RDS applies newer minors itself (AutoMinorVersionUpgrade); never lower this below what runs.
+  DatabaseInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedPattern: "^db\\.[a-z0-9]+\\.[a-z0-9]+$"
+    Description: RDS instance class. db.t4g.micro is the cheapest Graviton class.
+  DatabaseAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 1000
+    Description: Storage in GB (gp3). 20 is the gp3 minimum.
+  DatabaseMultiAz:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: A standby in a second zone. Doubles the instance cost.
+  DatabaseBackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 35
+    Description: Automated backups and point-in-time recovery window, in days.
+  DatabaseDeletionProtection:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true refuses to delete the database (and so the stack) until it is switched off.
+      false for the demo so scripts/teardown_ecs.sh can remove it; use true in production.
   TestPrincipalArn:
     Type: String
     Default: ""
@@ -97,6 +148,7 @@ Rules:
 Conditions:
   HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
   HasTestPrincipal: !Not [!Equals [!Ref TestPrincipalArn, ""]]
+  HasDatabase: !Equals [!Ref CreateDatabase, "true"]
 
 Resources:
   # --- network: two public subnets, no NAT gateway -------------------------------------------
@@ -173,6 +225,55 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       RouteTableId: !Ref PublicRouteTable
 
+  # --- private subnets for the database: no route out of the VPC at all ---------------------
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: HasDatabase
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.0.128/26
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private-a"
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: HasDatabase
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.0.192/26
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private-b"
+
+  # Only the VPC-local route, which every route table has. No internet or NAT route.
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: HasDatabase
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private"
+
+  PrivateSubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: HasDatabase
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: HasDatabase
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
   # The task has a public IP only so it can reach ECR, S3, STS, IAM and CloudWatch without a
   # NAT gateway. Nothing on the internet can reach it: its only ingress is the ALB.
   TaskSecurityGroup:
@@ -212,6 +313,39 @@ Resources:
           ToPort: 8000
           DestinationSecurityGroupId: !Ref TaskSecurityGroup
           Description: To the broker task only
+
+  # PostgreSQL from the broker task and nothing else. The database starts no connections, so its
+  # egress is a single rule to an address that cannot exist on this network (CloudFormation
+  # otherwise adds allow-all egress).
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasDatabase
+    Properties:
+      GroupDescription: Broker database. PostgreSQL from the broker task only; no egress.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref TaskSecurityGroup
+          Description: PostgreSQL from the broker task only
+      SecurityGroupEgress:
+        - IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp: 127.0.0.1/32
+          Description: No egress
+
+  TaskEgressToDatabase:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasDatabase
+    Properties:
+      GroupId: !Ref TaskSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DatabaseSecurityGroup
+      Description: PostgreSQL to the broker database only
 
   TaskIngressFromAlb:
     Type: AWS::EC2::SecurityGroupIngress
@@ -296,6 +430,63 @@ Resources:
     Type: AWS::CloudFormation::WaitConditionHandle
     Metadata:
       Listener: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+
+  # --- database ------------------------------------------------------------------------------
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: HasDatabase
+    Properties:
+      DBSubnetGroupDescription: Private subnets for the broker database
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+
+  DatabaseParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Condition: HasDatabase
+    Properties:
+      Description: Broker database. TLS required on every connection.
+      Family: postgres17
+      Parameters:
+        rds.force_ssl: "1"
+        password_encryption: scram-sha-256
+
+  # A final snapshot is taken when the stack is deleted or the instance replaced: the grants and
+  # the audit chain are evidence. scripts/teardown_ecs.sh deletes that snapshot for the demo
+  # unless told to keep it; it finds it by the acb-stack tag copied onto snapshots.
+  Database:
+    Type: AWS::RDS::DBInstance
+    Condition: HasDatabase
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: !Ref DatabaseEngineVersion
+      AutoMinorVersionUpgrade: true
+      DBInstanceClass: !Ref DatabaseInstanceClass
+      AllocatedStorage: !Ref DatabaseAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: !Ref DatabaseMultiAz
+      DBName: acb
+      MasterUsername: acb
+      # RDS creates the password, stores it in Secrets Manager and rotates it. It never
+      # passes through this template, the deploy script or the task definition.
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      PubliclyAccessible: false
+      DBParameterGroupName: !Ref DatabaseParameters
+      BackupRetentionPeriod: !Ref DatabaseBackupRetentionDays
+      DeletionProtection: !Ref DatabaseDeletionProtection
+      CopyTagsToSnapshot: true
+      EnableIAMDatabaseAuthentication: false
+      EnablePerformanceInsights: false
+      MonitoringInterval: 0
+      Tags:
+        - Key: acb-stack
+          Value: !Ref "AWS::StackName"
 
   # --- audit head checkpoints ----------------------------------------------------------------
   # Retained on stack deletion: it is evidence. scripts/teardown_ecs.sh empties and deletes it
@@ -410,6 +601,22 @@ Resources:
                 Effect: Deny
                 Action: "sts:AssumeRole"
                 NotResource: !Ref CeilingRoleArn
+
+  # The broker reads the database credentials itself, per new connection, so a rotation by
+  # RDS needs no restart. The secret uses the aws/secretsmanager key, so no KMS grant is needed.
+  DatabaseCredentialsReader:
+    Type: AWS::IAM::RolePolicy
+    Condition: HasDatabase
+    Properties:
+      RoleName: !Ref TaskRole
+      PolicyName: read-the-database-credentials
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadTheDatabaseSecret
+            Effect: Allow
+            Action: "secretsmanager:GetSecretValue"
+            Resource: !GetAtt Database.MasterUserSecret.SecretArn
 
   ExecutionRole:
     Type: AWS::IAM::Role
@@ -541,6 +748,18 @@ Resources:
               Value: !Ref AuditExportIntervalSeconds
             - Name: ACB_CONFIG_VERSION
               Value: !Ref ConfigVersion
+            # No password in the URL: user and password come from the RDS-managed secret.
+            # sslmode=require encrypts; it does not check the server certificate against the RDS CA.
+            - !If
+              - HasDatabase
+              - Name: ACB_DATABASE_URL
+                Value: !Sub "postgresql://${Database.Endpoint.Address}:${Database.Endpoint.Port}/acb?sslmode=require&connect_timeout=5&application_name=acb"
+              - !Ref "AWS::NoValue"
+            - !If
+              - HasDatabase
+              - Name: ACB_DATABASE_CREDENTIALS
+                Value: !GetAtt Database.MasterUserSecret.SecretArn
+              - !Ref "AWS::NoValue"
           Secrets:
             - Name: ACB_POLICY_YAML
               ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PolicyParameterName}"
@@ -564,9 +783,17 @@ Resources:
               awslogs-region: !Ref "AWS::Region"
               awslogs-stream-prefix: broker
 
+  # The task must not start before it may read the database secret and reach the database.
+  # DependsOn cannot name a conditional resource, so this handle carries the dependency.
+  DatabaseReady:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      Ready: !If [HasDatabase, [!Ref DatabaseCredentialsReader, !Ref TaskEgressToDatabase], none]
+
   Service:
     Type: AWS::ECS::Service
     DependsOn:
+      - DatabaseReady
       - ForwardingListenerReady
       - TaskIngressFromAlb
       - DefaultRoute
@@ -578,10 +805,12 @@ Resources:
       LaunchType: FARGATE
       PlatformVersion: LATEST
       DesiredCount: 1
-      # One task at a time: the SQLite store and the JSONL audit log belong to a single process.
+      # With PostgreSQL every task shares one store and one audit chain, so a deployment starts the
+      # new task before stopping the old one. Without it, SQLite and the JSONL audit log belong to
+      # a single process: one task at a time.
       DeploymentConfiguration:
-        MinimumHealthyPercent: 0
-        MaximumPercent: 100
+        MinimumHealthyPercent: !If [HasDatabase, 100, 0]
+        MaximumPercent: !If [HasDatabase, 200, 100]
         DeploymentCircuitBreaker:
           Enable: true
           Rollback: true
@@ -626,3 +855,10 @@ Outputs:
   AuditTestRoleArn:
     Condition: HasTestPrincipal
     Value: !GetAtt AuditTestRole.Arn
+  DatabaseEndpoint:
+    Condition: HasDatabase
+    Value: !Sub "${Database.Endpoint.Address}:${Database.Endpoint.Port}"
+  DatabaseSecretArn:
+    Condition: HasDatabase
+    Description: The RDS-managed secret. Operators read it for verify-audit --database-url; the task reads it to connect.
+    Value: !GetAtt Database.MasterUserSecret.SecretArn

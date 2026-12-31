@@ -82,6 +82,17 @@ def test_execution_role_reads_only_the_named_config_and_one_repository(ecs):
         assert not any(a.endswith("*") for a in actions(s))
 
 
+def env_entries(container: dict) -> list[dict]:
+    """Environment entries, with conditional ones (!If [cond, entry, NoValue]) unwrapped."""
+    out = []
+    for e in container["Environment"]:
+        if "If" in e:
+            assert e["If"][2] == {"Ref": "AWS::NoValue"}
+            e = e["If"][1]
+        out.append(e)
+    return out
+
+
 def test_container_is_read_only_non_root_and_small(ecs):
     td = ecs["Resources"]["TaskDefinition"]["Properties"]
     assert (td["Cpu"], td["Memory"], td["RuntimePlatform"]["CpuArchitecture"]) == ("256", "512", "ARM64")
@@ -92,7 +103,7 @@ def test_container_is_read_only_non_root_and_small(ecs):
     assert c["LogConfiguration"]["LogDriver"] == "awslogs" and "healthz" in c["HealthCheck"]["Command"][-1]
     # Secrets come from SSM / Secrets Manager, never from plain environment values or parameters.
     assert {s["Name"] for s in c["Secrets"]} == {"ACB_POLICY_YAML", "ACB_SIGNING_KEY_PEM"}
-    assert not any(re.search("KEY|PEM|SECRET|TOKEN|PASSWORD", e["Name"]) for e in c["Environment"])
+    assert not any(re.search("KEY|PEM|SECRET|TOKEN|PASSWORD", e["Name"]) for e in env_entries(c))
     assert ecs["Resources"]["LogGroup"]["Properties"]["RetentionInDays"] <= 14
 
 
@@ -189,8 +200,112 @@ def test_dockerfile_and_dockerignore():
     assert "*" in ignore and "!acb/" in ignore and "!requirements.txt" in ignore
 
 
-@pytest.mark.parametrize("script", ["deploy_ecs.sh", "teardown_ecs.sh", "docker_smoke.sh"])
+@pytest.mark.parametrize("script", ["deploy_ecs.sh", "teardown_ecs.sh", "docker_smoke.sh", "postgres_smoke.sh"])
 def test_scripts_fail_fast_and_never_trace(script):
     text = (ROOT / "scripts" / script).read_text()
     assert text.startswith("#!/usr/bin/env bash\n") and "\nset -euo pipefail\n" in text
     assert "set -x" not in text and "xtrace" not in text
+
+
+def test_postgres_smoke_sets_a_region_for_local_secrets_manager():
+    text = (ROOT / "scripts" / "postgres_smoke.sh").read_text()
+    assert "AWS_REGION=us-west-2 AWS_DEFAULT_REGION=us-west-2" in text
+    assert 'region_name=os.environ["AWS_REGION"]' in text
+    assert "openssl req" in text
+    assert 'chmod 755 "$TLS_DIR"' in text
+    assert "ssl_cert_file=/tls/server.crt" in text
+
+
+# ---------- PostgreSQL: state that outlives a task ----------
+
+
+def test_database_is_private_encrypted_tls_only_and_its_password_never_leaves_rds(ecs):
+    res, params = ecs["Resources"], ecs["Parameters"]
+    db = res["Database"]
+    p = db["Properties"]
+    assert db["Condition"] == "HasDatabase" and params["CreateDatabase"]["Default"] == "true"
+    assert db["DeletionPolicy"] == "Snapshot" and db["UpdateReplacePolicy"] == "Snapshot"
+    assert p["Engine"] == "postgres" and p["StorageEncrypted"] is True and p["PubliclyAccessible"] is False
+    assert p["ManageMasterUserPassword"] is True
+    assert "MasterUserPassword" not in p and "MasterUserSecret" not in p  # RDS creates and rotates it
+    assert p["DeletionProtection"] == {"Ref": "DatabaseDeletionProtection"}
+    assert params["DatabaseDeletionProtection"]["AllowedValues"] == ["true", "false"]
+    assert p["VPCSecurityGroups"] == [{"Ref": "DatabaseSecurityGroup"}]
+    assert p["DBParameterGroupName"] == {"Ref": "DatabaseParameters"}
+    assert res["DatabaseParameters"]["Properties"]["Parameters"]["rds.force_ssl"] == "1"
+    assert res["DatabaseParameters"]["Properties"]["Family"] == "postgres17"
+    assert re.fullmatch(params["DatabaseEngineVersion"]["AllowedPattern"], params["DatabaseEngineVersion"]["Default"])
+    assert (
+        params["DatabaseInstanceClass"]["Default"] == "db.t4g.micro" and params["DatabaseMultiAz"]["Default"] == "false"
+    )
+    assert p["CopyTagsToSnapshot"] is True and {"Key": "acb-stack", "Value": {"Ref": "AWS::StackName"}} in p["Tags"]
+    # Nothing secret is a parameter or an output value of its own.
+    assert not [n for n in params if re.search("PASSWORD|SECRET$", n.upper())]
+
+
+def test_database_subnets_have_no_route_out_and_only_the_task_reaches_the_database(ecs):
+    res = ecs["Resources"]
+    group = res["DatabaseSubnetGroup"]["Properties"]["SubnetIds"]
+    assert group == [{"Ref": "PrivateSubnetA"}, {"Ref": "PrivateSubnetB"}]
+    for sn in ("PrivateSubnetA", "PrivateSubnetB"):
+        assert res[sn]["Properties"]["MapPublicIpOnLaunch"] is False
+    routes = [r["Properties"] for r in res.values() if r["Type"] == "AWS::EC2::Route"]
+    assert all(r["RouteTableId"] == {"Ref": "PublicRouteTable"} for r in routes)  # no route on the private table
+    assocs = {
+        r["Properties"]["SubnetId"]["Ref"]: r["Properties"]["RouteTableId"]["Ref"]
+        for r in res.values()
+        if r["Type"] == "AWS::EC2::SubnetRouteTableAssociation"
+    }
+    assert assocs["PrivateSubnetA"] == assocs["PrivateSubnetB"] == "PrivateRouteTable"
+    sg = res["DatabaseSecurityGroup"]["Properties"]
+    (ingress,) = sg["SecurityGroupIngress"]
+    assert (ingress["FromPort"], ingress["ToPort"]) == (5432, 5432)
+    assert ingress["SourceSecurityGroupId"] == {"Ref": "TaskSecurityGroup"} and "CidrIp" not in ingress
+    (egress,) = sg["SecurityGroupEgress"]
+    assert egress["CidrIp"] == "127.0.0.1/32"  # replaces CloudFormation's default allow-all egress
+    out = res["TaskEgressToDatabase"]["Properties"]
+    assert out["GroupId"] == {"Ref": "TaskSecurityGroup"} and out["DestinationSecurityGroupId"] == {
+        "Ref": "DatabaseSecurityGroup"
+    }
+    assert (out["FromPort"], out["ToPort"]) == (5432, 5432)
+
+
+def test_task_reads_exactly_the_database_secret_and_gets_no_password_in_its_definition(ecs):
+    res = ecs["Resources"]
+    pol = res["DatabaseCredentialsReader"]
+    assert pol["Condition"] == "HasDatabase" and pol["Properties"]["RoleName"] == {"Ref": "TaskRole"}
+    (stmt,) = statements(pol["Properties"]["PolicyDocument"])
+    assert (stmt["Effect"], stmt["Action"]) == ("Allow", "secretsmanager:GetSecretValue")
+    assert stmt["Resource"] == {"GetAtt": "Database.MasterUserSecret.SecretArn"}
+    (c,) = res["TaskDefinition"]["Properties"]["ContainerDefinitions"]
+    env = {e["Name"]: e["Value"] for e in env_entries(c)}
+    url = env["ACB_DATABASE_URL"]["Sub"]
+    assert url.startswith("postgresql://${Database.Endpoint.Address}:${Database.Endpoint.Port}/acb?")
+    assert "sslmode=require" in url and "@" not in url  # no user or password in the URL
+    assert env["ACB_DATABASE_CREDENTIALS"] == {"GetAtt": "Database.MasterUserSecret.SecretArn"}
+    assert "ACB_DATABASE_URL" not in {s["Name"] for s in c["Secrets"]}
+
+
+def test_service_rolls_with_a_database_and_runs_one_task_at_a_time_without(ecs):
+    svc = ecs["Resources"]["Service"]
+    dc = svc["Properties"]["DeploymentConfiguration"]
+    assert dc["MinimumHealthyPercent"] == {"If": ["HasDatabase", 100, 0]}
+    assert dc["MaximumPercent"] == {"If": ["HasDatabase", 200, 100]}
+    assert "DatabaseReady" in svc["DependsOn"]
+    ready = ecs["Resources"]["DatabaseReady"]["Metadata"]["Ready"]["If"]
+    assert ready[0] == "HasDatabase" and {"Ref": "DatabaseCredentialsReader"} in ready[1]
+    assert {"DatabaseEndpoint", "DatabaseSecretArn"} <= set(ecs["Outputs"])
+    conditional = [n for n, r in ecs["Resources"].items() if r.get("Condition") == "HasDatabase"]
+    assert set(conditional) == {
+        "PrivateSubnetA",
+        "PrivateSubnetB",
+        "PrivateRouteTable",
+        "PrivateSubnetARoute",
+        "PrivateSubnetBRoute",
+        "DatabaseSecurityGroup",
+        "TaskEgressToDatabase",
+        "DatabaseSubnetGroup",
+        "DatabaseParameters",
+        "Database",
+        "DatabaseCredentialsReader",
+    }

@@ -39,6 +39,9 @@ case "$1 $2" in
     elif has "TaskRoleArn"; then echo "arn:aws:iam::123456789012:role/acb-ecs-TaskRole-ABC"
     elif has "ServiceUrl"; then echo "http://the-alb.example"
     else echo "(outputs table)"; fi ;;
+  "cloudformation describe-stack-resource") if has "Database"; then echo "acb-ecs-database-x1y2z3"; fi ;;
+  "rds describe-db-instances") echo "${STUB_DB_PROTECTED:-False}" ;;
+  "rds describe-db-snapshots") if ! gone snapshot; then echo "acb-ecs-database-x1y2z3-snapshot-abc"; fi ;;
   "ecr describe-repositories") if gone repo; then exit 254; fi ;;
   "ecr get-login-password") echo "ECR-PASSWORD-DO-NOT-PRINT" ;;
   "ecr describe-images") echo "sha256:0123abcd" ;;
@@ -151,12 +154,21 @@ def test_deploy_runs_every_step_in_order(run):
         "CertificateArn= ",
         "AuditRetentionMode=GOVERNANCE",
         "AuditRetentionDays=1",
+        "CreateDatabase=true",
+        "DatabaseDeletionProtection=false",
     ):
         assert want in ecs + " ", want
     assert "ExtraBrokerPrincipalArn=arn:aws:iam::123456789012:role/acb-ecs-TaskRole-ABC" in calls[order[7]]
     # Every AWS call, and the key generation, used the requested profile and the default region.
     assert all(c.startswith(("aws[Tian001/us-west-2]", "python[Tian001/us-west-2]", "docker ")) for c in calls)
     assert "plain HTTP" in out and "the-alb.example/healthz" in out
+
+
+def test_deploy_database_switches(run):
+    rc, out, calls = run("deploy_ecs.sh", "--allowed-cidr", "203.0.113.7/32", "--no-database", "--deletion-protection")
+    assert rc == 0, out
+    ecs = calls[index(calls, "cloudformation deploy", "--stack-name acb-ecs")]
+    assert "CreateDatabase=false" in ecs and "DatabaseDeletionProtection=true" in ecs
 
 
 def test_deploy_never_shows_or_stores_a_secret(run, tmp_path):
@@ -242,6 +254,7 @@ def test_teardown_removes_everything_in_order(run):
         index(calls, "cloudformation deploy", "--stack-name acb-sts", "ExtraBrokerPrincipalArn="),
         index(calls, "cloudformation delete-stack", "--stack-name acb-ecs"),
         index(calls, "cloudformation wait stack-delete-complete"),
+        index(calls, "rds delete-db-snapshot", "acb-ecs-database-x1y2z3-snapshot-abc"),
         index(calls, "s3api delete-objects", "--bypass-governance-retention"),
         index(calls, "s3api delete-bucket", "acb-ecs-audit-123456789012-us-west-2"),
         index(calls, "secretsmanager delete-secret", "acb-ecs/signing-key", "--force-delete-without-recovery"),
@@ -253,6 +266,23 @@ def test_teardown_removes_everything_in_order(run):
     assert sum("s3api delete-objects" in c for c in calls) == 2  # looped until the listing came back empty
     assert {c.split("]")[0] for c in calls if c.startswith("aws[")} == {"aws[Tian001/us-west-2"}
     assert "Nothing from acb-ecs is left" in out
+
+
+def test_teardown_checks_deletion_protection_before_deleting_the_stack(run):
+    rc, out, calls = run("teardown_ecs.sh")
+    assert rc == 0, out
+    assert index(calls, "rds describe-db-instances", "acb-ecs-database-x1y2z3") < index(calls, "delete-stack")
+    snap = calls[index(calls, "rds describe-db-snapshots")]
+    assert "--snapshot-type manual" in snap and "acb-stack" in snap and "acb-ecs" in snap
+    rc, out, calls = run("teardown_ecs.sh", STUB_DB_PROTECTED="True")
+    assert rc == 4 and "deletion protection on" in out
+    assert absent(calls, "delete-stack") and absent(calls, "delete-db-snapshot") and absent(calls, "delete-bucket")
+
+
+def test_teardown_can_keep_the_final_snapshot(run):
+    rc, out, calls = run("teardown_ecs.sh", "--keep-db-snapshot")
+    assert rc == 0, out
+    assert absent(calls, "rds delete-db-snapshot") and "kept acb-ecs-database-x1y2z3-snapshot-abc" in out
 
 
 def test_teardown_says_compliance_objects_cannot_be_removed(run):
@@ -268,11 +298,11 @@ def test_teardown_says_compliance_objects_cannot_be_removed(run):
 
 
 def test_teardown_twice_is_a_no_op(run):
-    rc, out, calls = run("teardown_ecs.sh", STUB_GONE="stack,bucket,secret,param,repo", STUB_EXTRA="")
+    rc, out, calls = run("teardown_ecs.sh", STUB_GONE="stack,bucket,secret,param,repo,snapshot", STUB_EXTRA="")
     assert rc == 0, out
     for verb in ("delete", "deploy", "put-", "create"):
         assert absent(calls, verb), verb
-    assert out.count("already gone") == 5 and "already empty" in out
+    assert out.count("already gone") == 5 and "already empty" in out and "no final snapshot" in out
 
 
 def test_teardown_keep_repo_and_missing_sts_stack(run):

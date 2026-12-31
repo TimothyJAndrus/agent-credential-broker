@@ -169,13 +169,15 @@ class SqliteStore(_Base):
 
 
 class PostgresStore(_Base):
-    def __init__(self, dsn: str, clock=time.time, min_size: int = 1, max_size: int = 10):
+    def __init__(self, dsn: str, clock=time.time, min_size: int = 1, max_size: int = 10, credentials=None):
+        """``credentials``: optional callable returning ``{"user", "password"}``, called for every new
+        connection (see dbcreds.py), so a rotated password is picked up without a restart."""
         from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
 
-        self.pool = ConnectionPool(
-            dsn, min_size=min_size, max_size=max_size, open=True, kwargs={"autocommit": True, "row_factory": dict_row}
-        )
+        static = {"autocommit": True, "row_factory": dict_row}
+        kwargs = static if credentials is None else (lambda: {**static, **credentials()})
+        self.pool = ConnectionPool(dsn, min_size=min_size, max_size=max_size, open=True, kwargs=kwargs)
         self.clock = clock
         with self.pool.connection() as c:
             c.execute("SELECT pg_advisory_lock(7400001)")
@@ -238,7 +240,9 @@ class PostgresStore(_Base):
 Store = SqliteStore  # backwards-compatible name
 
 
-def open_store(url: str, clock=time.time):
+def open_store(url: str, clock=time.time, credentials=None):
     if url.startswith(("postgres://", "postgresql://")):
-        return PostgresStore(url, clock=clock)
+        return PostgresStore(url, clock=clock, credentials=credentials)
+    if credentials is not None:
+        raise ValueError("database credentials from a secret need a postgresql:// ACB_DATABASE_URL")
     return SqliteStore(url.removeprefix("sqlite:///") if url.startswith("sqlite:///") else url, clock=clock)

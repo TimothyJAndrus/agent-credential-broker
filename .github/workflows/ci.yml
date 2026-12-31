@@ -38,6 +38,8 @@ jobs:
         run: docker build -t acb:ci .
       - name: Container runs read-only and non-root, and issues a grant
         run: scripts/docker_smoke.sh --image acb:ci --no-build
+      - name: State outlives the container (PostgreSQL with TLS, credentials from a Secrets Manager secret)
+        run: scripts/postgres_smoke.sh --image acb:ci --no-build
       - name: Demo runs end to end
         run: python scripts/demo.py
       - name: Dependency audit (fails on any known vulnerability)
