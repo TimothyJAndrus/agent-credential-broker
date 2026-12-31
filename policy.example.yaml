@@ -31,9 +31,17 @@ approvers:
 #     client_id: 1234567890-abc.apps.googleusercontent.com
 #     client_secret_env: ACB_OIDC_CLIENT_SECRET   # omit for a public client
 #     session_seconds: 600                    # how long a sign-in lasts (60..3600)
-#   notify:
+#   notify:                                   # each message has Approve and Deny buttons
 #     - {type: telegram, bot_token_env: ACB_TELEGRAM_BOT_TOKEN, chat_id: "123456789"}
 #     - {type: slack, webhook_url_env: ACB_SLACK_WEBHOOK_URL}
+#     # Optional, and not with require_sso: presses come back to the broker. Telegram callback mode
+#     # registers a webhook, which stops getUpdates for that bot: give it a bot of its own.
+#     # - {type: telegram, bot_token_env: ACB_TG_APPROVALS_BOT, chat_id: "123456789", mode: callback,
+#     #    webhook_secret_env: ACB_TG_WEBHOOK_SECRET}
+#     # - {type: slack, webhook_url_env: ACB_SLACK_WEBHOOK_URL, mode: interactive,
+#     #    signing_secret_env: ACB_SLACK_SIGNING_SECRET}
+#   (with callback or interactive mode, list who may press: approvers.tim.telegram: {user_id: "123456789"},
+#    approvers.tim.slack: {user_id: U012AB3CD})
 
 agents:
   support-bot:

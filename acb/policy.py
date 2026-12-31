@@ -129,8 +129,9 @@ def load(path: str | Path) -> Policy:
         server_id=str(doc.get("server_id", "agent-credential-broker")),
     )
     for name, raw in (doc.get("approvers") or {}).items():
-        # An approver who signs in through SSO needs no API key.
-        policy.approvers[name] = _principal(name, raw, "approver", required=not (raw or {}).get("sso"))
+        # An approver who signs in through SSO, or presses buttons in Telegram or Slack, needs no API key.
+        other = any((raw or {}).get(k) for k in ("sso", "telegram", "slack"))
+        policy.approvers[name] = _principal(name, raw, "approver", required=not other)
     for name, raw in (doc.get("agents") or {}).items():
         if name in policy.approvers:
             raise PolicyError(f"{name} cannot be both an agent and an approver")

@@ -7,6 +7,7 @@ an agent, a link-preview bot, or someone holding an old or altered link would tr
 import base64
 import json
 import threading
+from urllib.parse import urlsplit
 
 import jwt
 import pytest
@@ -176,8 +177,8 @@ def test_link_approval_is_recorded_as_a_link_decision_with_its_channel(lk):
 
 
 def test_link_denial_uses_the_same_event_as_the_api_key_path(lk):
-    gid, paths = lk.pending()
-    assert decide(lk, paths["slack"], "deny").status_code == 200
+    gid, _ = lk.pending()
+    assert decide(lk, lk.deny_paths["slack"], "deny").status_code == 200
     rec = lk.records()[-1]
     assert lk.state(gid) == "denied" and rec["event"] == "grant.denied_by_human" and rec["by"] == "link:slack"
     assert lk.api.post(f"/v1/grants/{gid}/credentials", headers=lk.agent()).status_code == 409
@@ -199,15 +200,19 @@ def test_api_key_endpoints_are_unchanged_by_links(lk):
 
 
 def test_replayed_link_is_dead_after_one_decision(lk):
-    gid, paths = lk.pending()
+    gid, _ = lk.pending()
+    paths = lk.deny_paths
     assert decide(lk, paths["telegram"], "deny").status_code == 200
-    again = decide(lk, paths["telegram"], "approve")  # change my mind / attacker replays the captured request
+    again = decide(lk, paths["telegram"], "deny")  # an attacker replays the captured request
     assert again.status_code == 410 and "used" in again.text
     assert lk.events()[-1] == "approval.link_replayed" and lk.state(gid) == "denied"
     assert lk.client.get(paths["telegram"]).status_code == 410
     # The other channel's link for the same grant is dead too: the grant is no longer pending.
     assert lk.client.get(paths["slack"]).status_code == 410
-    assert decide(lk, paths["slack"], "approve").status_code == 410
+    assert decide(lk, paths["slack"], "deny").status_code == 410
+    # The Approve buttons of both messages are dead as well.
+    approve_paths = {k: urlsplit(v[-1]).path for k, v in lk.out.links().items()}
+    assert all(decide(lk, p, "approve").status_code == 410 for p in approve_paths.values())
     assert lk.state(gid) == "denied" and lk.events().count("grant.approved") == 0
 
 
@@ -218,14 +223,17 @@ def test_two_simultaneous_clicks_produce_one_decision(lk):
     def click(verdict):
         c = lk.new_client()
         start.wait()
-        results.append(decide(lk, paths["telegram"], verdict, client=c).status_code)
+        path = paths["telegram"] if verdict == "approve" else lk.deny_paths["telegram"]
+        results.append(decide(lk, path, verdict, client=c).status_code)
 
+    # Both buttons of one message, each tapped four times at once: one decision in total.
     threads = [threading.Thread(target=click, args=(v,)) for v in ["approve", "deny"] * 4]
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert sorted(results) == [200] + [410] * 7
     decisions = [e for e in lk.events() if e in ("grant.approved", "grant.denied_by_human")]
-    assert len(decisions) == 1 and lk.events().count("approval.link_replayed") == 7
+    # Six repeat taps hit a spent link; the first tap of the other button lost the race on the grant itself.
+    assert len(decisions) == 1 and lk.events().count("approval.link_replayed") == 6
     assert lk.audit.verify()[0]
 
 
@@ -362,7 +370,7 @@ def test_justification_cannot_inject_into_the_page(lk, why):
     page = lk.client.get(paths["telegram"]).text
     for raw in ("<script", "</b>", "<img", "<form action", "evil.example>", "\u202e"):
         assert raw not in page
-    assert page.count("<form ") == 1 and page.count("<button ") == 2 and page.count("</pre>") == 1
+    assert page.count("<form ") == 1 and page.count("<button ") == 1 and page.count("</pre>") == 1
     assert page.count("<a ") == 0  # a markdown or Slack-style link stays text
     import html as html_mod
 

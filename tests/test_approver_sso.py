@@ -84,7 +84,8 @@ def test_signed_in_approver_decides_and_is_recorded_by_name(sso):
 
 def test_a_different_approver_is_recorded_under_their_own_name(sso):
     """ana has no API key at all; she is matched by ``sub``. Her decision must not be attributed to tim."""
-    gid, paths = sso.pending()
+    gid, _ = sso.pending()
+    paths = sso.deny_paths
     sso.idp.user = {"sub": "idp-user-ana", "email": "ana@elsewhere.example", "email_verified": True}
     assert sso.sign_in(link_path=paths["slack"]).status_code == 303
     page = signed_in_page(sso, paths["slack"])
@@ -102,7 +103,8 @@ def test_cookie_is_not_marked_secure_only_on_a_loopback_http_broker(tmp_path):
     local = SSO.replace(PUBLIC, "http://127.0.0.1:8791")
     env = build(tmp_path, local, approvers=SSO_APPROVERS, base_url="http://127.0.0.1:8791")
     _, paths = env.pending()
-    assert "Review: http://127.0.0.1:8791/approve/" in env.out.telegram[0]["text"]  # no button for loopback
+    assert "Approve: http://127.0.0.1:8791/approve/" in env.out.telegram[0]["text"]  # no buttons for loopback
+    assert "Deny: http://127.0.0.1:8791/approve/" in env.out.telegram[0]["text"]
     start = env.client.get(f"{paths['telegram']}/login")
     assert start.status_code == 302 and "Secure" not in cookie_line(start, FLOW_COOKIE)
     with pytest.raises(PolicyError, match="must be https"):

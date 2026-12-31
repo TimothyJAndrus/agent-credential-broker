@@ -30,8 +30,16 @@ PUBLIC = "https://broker.example"
 BOT_TOKEN = "123456789:AAH-fake_bot_token_DoNotLeak"
 SLACK_URL = "https://hooks.slack.com/services/T0000/B0000/SlackSecretDoNotLeak"
 CLIENT_SECRET = "oidc-client-secret-DoNotLeak"
-SECRETS = (BOT_TOKEN, SLACK_URL, "SlackSecretDoNotLeak", CLIENT_SECRET)
-ENV = {"TEST_TG_TOKEN": BOT_TOKEN, "TEST_SLACK_URL": SLACK_URL, "TEST_OIDC_SECRET": CLIENT_SECRET}
+TG_HOOK_SECRET = "tg-webhook-secret-DoNotLeak"
+SLACK_SIGNING = "slack-signing-secret-DoNotLeak"
+SECRETS = (BOT_TOKEN, SLACK_URL, "SlackSecretDoNotLeak", CLIENT_SECRET, TG_HOOK_SECRET, SLACK_SIGNING)
+ENV = {
+    "TEST_TG_TOKEN": BOT_TOKEN,
+    "TEST_SLACK_URL": SLACK_URL,
+    "TEST_OIDC_SECRET": CLIENT_SECRET,
+    "TEST_TG_HOOK": TG_HOOK_SECRET,
+    "TEST_SLACK_SIGNING": SLACK_SIGNING,
+}
 ISSUER = "https://idp.example"
 CLIENT_ID = "acb-approvals-client"
 
@@ -154,8 +162,10 @@ class Outbound:
 
     def __init__(self, idp: FakeIdp):
         self.idp = idp
-        self.telegram: list[dict] = []
-        self.slack: list[dict] = []
+        self.telegram: list[dict] = []  # sendMessage bodies
+        self.telegram_calls: list[tuple[str, dict]] = []  # every Bot API call: (method, body)
+        self.slack: list[dict] = []  # incoming-webhook bodies
+        self.slack_responses: list[tuple[str, dict]] = []  # posts to an interaction's response_url
         self.requests: list[httpx2.Request] = []
         self.fail: dict[str, object] = {}  # host -> Exception class or int status
 
@@ -171,31 +181,45 @@ class Outbound:
         if isinstance(how, int):
             return httpx2.Response(how, json={"ok": False, "description": f"error for {request.url}"})
         if host == "api.telegram.org":
-            assert request.url.path == f"/bot{BOT_TOKEN}/sendMessage"
-            self.telegram.append(json.loads(request.content))
-            return httpx2.Response(200, json={"ok": True, "result": {"message_id": 1}})
+            prefix, _, method = request.url.path.rpartition("/")
+            assert prefix == f"/bot{BOT_TOKEN}"
+            body = json.loads(request.content)
+            self.telegram_calls.append((method, body))
+            if method == "sendMessage":
+                self.telegram.append(body)
+                return httpx2.Response(200, json={"ok": True, "result": {"message_id": len(self.telegram)}})
+            return httpx2.Response(200, json={"ok": True, "result": True})
         if host == "hooks.slack.com":
-            assert str(request.url) == SLACK_URL
-            self.slack.append(json.loads(request.content))
+            if str(request.url) == SLACK_URL:
+                self.slack.append(json.loads(request.content))
+            else:
+                assert request.url.path.startswith("/actions/")
+                self.slack_responses.append((str(request.url), json.loads(request.content)))
             return httpx2.Response(200, text="ok")
         if host == "idp.example":
             return self.idp.handle(request)
         return httpx2.Response(404)
 
-    def links(self) -> dict[str, list[str]]:
-        """Full approval URLs by channel, in the order they were sent."""
+    def links(self, which: str = "approve") -> dict[str, list[str]]:
+        """Full URLs behind the Approve (or Deny) button, by channel, in the order they were sent."""
+        i = {"approve": 0, "deny": 1}[which]
         out = {"telegram": [], "slack": []}
         for m in self.telegram:
             if "reply_markup" in m:
-                out["telegram"].append(m["reply_markup"]["inline_keyboard"][0][0]["url"])
+                b = m["reply_markup"]["inline_keyboard"][0][i]
+                if "url" in b:
+                    out["telegram"].append(b["url"])
             else:
-                out["telegram"].append(m["text"].rsplit("Review: ", 1)[1].strip())
+                label = "Approve: " if which == "approve" else "Deny: "
+                out["telegram"].append(html.unescape(m["text"].split(label, 1)[1].split("\n", 1)[0].strip()))
         for m in self.slack:
-            out["slack"].append(re.search(r"<(https?://[^|>]+)\|Review request>", m["text"]).group(1))
+            b = m["blocks"][1]["elements"][i]
+            if "url" in b:
+                out["slack"].append(b["url"])
         return out
 
-    def tokens(self) -> list[str]:
-        return [TOKEN_IN_URL.search(u).group(1) for urls in self.links().values() for u in urls]
+    def tokens(self, which: str = "approve") -> list[str]:
+        return [TOKEN_IN_URL.search(u).group(1) for urls in self.links(which).values() for u in urls]
 
 
 def build(tmp_path, approvals: str = LINKS, approvers: str | None = None, environ=None, base_url: str = PUBLIC):
@@ -246,13 +270,19 @@ def build(tmp_path, approvals: str = LINKS, approvers: str | None = None, enviro
             json={"action": "write", "resource": resource, "ttl_seconds": 600, "justification": why},
         )
 
-    def pending(why="send the reply", n=0):
-        """Ask for something that needs approval; return (grant id, {channel: path of its link})."""
+    def pending(why="send the reply", n=0, which="approve"):
+        """Ask for something that needs approval; return (grant id, {channel: path of its Approve link}).
+
+        ``e.deny_paths`` then holds the paths behind the Deny buttons of the same messages."""
         before = {k: len(v) for k, v in out.links().items()}
         r = ask(why, resource=f"s3://acme-data/outbox/reply-{n}.json")
         assert r.status_code == 202, r.text
-        paths = {k: urlsplit(v[before[k]]).path for k, v in out.links().items() if len(v) > before[k]}
-        return r.json()["grant"]["id"], paths
+
+        def new(w):
+            return {k: urlsplit(v[before[k]]).path for k, v in out.links(w).items() if len(v) > before[k]}
+
+        e.deny_paths = new("deny")
+        return r.json()["grant"]["id"], new(which)
 
     def sign_in(client=None, link_path=None):
         """Drive the whole sign-in in one browser. Returns the final response of the callback."""

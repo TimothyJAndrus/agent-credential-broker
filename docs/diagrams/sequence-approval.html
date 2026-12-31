@@ -69,7 +69,7 @@
     <div class="diagram-container">
       <svg viewBox="0 0 960 752" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sequence-approval-title sequence-approval-desc">
         <title id="sequence-approval-title">A request that needs a human</title>
-        <desc id="sequence-approval-desc">Sequence diagram: a rule marked approve leaves the grant pending and the broker sends a signed, single-use link to the chat channel; the approver opens it, the GET only shows the request, sign-in through the identity provider happens when required, one POST decides, and the agent then picks up the credentials once.</desc>
+        <desc id="sequence-approval-desc">Sequence diagram: a rule marked approve leaves the grant pending and the broker sends Approve and Deny buttons to the chat channel, each a signed, single-use link that can make one decision; the approver taps one, the GET only shows the request, sign-in through the identity provider happens when required, one POST decides, and the agent then picks up the credentials once.</desc>
         <defs>
           <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4a505e"/></marker>
           <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#b8421a"/></marker>
@@ -118,9 +118,9 @@
         <rect x="136" y="172" width="176" height="12" rx="2" fill="#f2f3f5"/>
         <text x="224" y="181" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.04em">202 · state pending, approve_by</text>
         <rect x="360" y="212" width="124" height="12" rx="2" fill="#f2f3f5"/>
-        <text x="422" y="221" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.04em">link /approve/{token}</text>
+        <text x="422" y="221" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.04em">Approve · Deny buttons</text>
         <rect x="526" y="248" width="136" height="12" rx="2" fill="#f2f3f5"/>
-        <text x="594" y="257" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.04em">approver opens the link</text>
+        <text x="594" y="257" fill="#5a6070" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.04em">approver taps a button</text>
         <rect x="534" y="284" width="120" height="12" rx="2" fill="#f2f3f5"/>
         <text x="594" y="293" fill="#2d4f8a" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.04em">GET /approve/{token}</text>
         <rect x="344" y="284" width="156" height="12" rx="2" fill="#f2f3f5"/>

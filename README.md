@@ -117,9 +117,9 @@ Set `ACB_DATABASE_URL=postgresql://...` and run as many instances as you like:
 - **Revocation edits are serialized** with an advisory lock, so two instances can't overwrite each other's deny list.
 - **Replay protection is shared.** Signature and OIDC `jti` nonces live in the database.
 
-## Approvals by link (Slack, Telegram) and approver SSO
+## Approvals by button (Slack, Telegram) and approver SSO
 
-A rule marked `approve` leaves the grant `pending`. With an `approvals` section in the policy, the broker then sends each configured channel a message with a link, and a person decides from the page behind it. The `X-Approver-Key` endpoints keep working exactly as before; both paths run the same state change and write the same audit events.
+A rule marked `approve` leaves the grant `pending`. With an `approvals` section in the policy, the broker then sends each configured channel a message with **Approve** and **Deny** buttons, and a person decides from there. The `X-Approver-Key` endpoints keep working exactly as before; both paths run the same state change and write the same audit events.
 
 ```yaml
 approvals:
@@ -130,18 +130,20 @@ approvals:
     client_id: 1234567890-abc.apps.googleusercontent.com
     client_secret_env: ACB_OIDC_CLIENT_SECRET  # the NAME of an environment variable
   notify:
-    - {type: telegram, bot_token_env: ACB_TELEGRAM_BOT_TOKEN, chat_id: "123456789"}
+    - {type: telegram, bot_token_env: ACB_TELEGRAM_BOT_TOKEN, chat_id: "123456789"}   # mode: url (default)
     - {type: slack, webhook_url_env: ACB_SLACK_WEBHOOK_URL}
 approvers:
   tim: {sso: {email: tim@example.com}}         # or {sub: "..."}; key_sha256 is optional once sso is set
   oncall: {sso: {group: acb-approvers}}        # anyone the provider puts in that group
 ```
 
-**The link.** `{public_url}/approve/{token}`. The token is a JWT signed with the broker's Ed25519 key under its own audience (`acb-approval`), so a credential the broker issued to an agent does not verify as a link, and a link does not verify as a credential. It names the grant, the channel it was sent to and a random id, and it expires when the approval window closes (15 minutes by default). Each channel gets its own link.
+**The buttons.** In the default `url` mode each button opens its own link, so one message carries two links: one that can only approve and one that can only deny (the token's `act` claim, inside the signature). Opening a button shows the request and a single confirm button; opening a URL never decides, because chat apps fetch URLs to build previews. A link from the Approve button cannot be used to deny, and trying does not spend it. Nothing comes back from Telegram or Slack in this mode: the broker only sends, so it needs no webhook and no update polling, and a Telegram bot token shared with another program that long-polls `getUpdates` keeps working for both. Telegram refuses URL buttons that are not public https, so with a loopback or plain-http `public_url` the two links are written out as text instead. Two optional modes have the chat service call the broker back; see [Callback and interactive buttons](#callback-and-interactive-buttons).
 
-- **`GET` changes nothing.** Slack and Telegram fetch URLs to build previews. The page shows the agent, the action and resource, the credential lifetime, the deadline, and the agent's justification in a box labelled as the agent's own unverified words. It has two forms, Approve and Deny.
-- **`POST` decides, once.** The link's id is consumed with one atomic insert before the decision runs, and the grant's state change is a compare-and-set. Eight simultaneous clicks produce one decision and seven `410`s; on PostgreSQL, ten links each clicked on three instances at once produce one decision per grant. After a decision by any path, every link for that grant answers `410`.
-- **The agent never sees the link.** It is not in any `/v1/grants` response or MCP tool result, and it is not logged. The audit log records only the link's random id (`approval.link_sent`, and `link` on the decision).
+**The link.** `{public_url}/approve/{token}`. The token is a JWT signed with the broker's Ed25519 key under its own audience (`acb-approval`), so a credential the broker issued to an agent does not verify as a link, and a link does not verify as a credential. It names the grant, the channel it was sent to, a random id and, for a button, the one decision it can make; it expires when the approval window closes (15 minutes by default). Each button in each channel gets its own link.
+
+- **`GET` changes nothing.** Slack and Telegram fetch URLs to build previews. The page shows the agent, the action and resource, the credential lifetime, the deadline, and the agent's justification in a box labelled as the agent's own unverified words, then the button's one decision (a link without `act`, minted by an operator, offers both).
+- **`POST` decides, once.** The link's id is consumed with one atomic insert before the decision runs, and the grant's state change is a compare-and-set. Both buttons of one message, each tapped four times at once, produce one decision and seven `410`s; on PostgreSQL, ten links each clicked on three instances at once produce one decision per grant. After a decision by any path, every link for that grant answers `410`.
+- **The agent never sees the link.** It is not in any `/v1/grants` response or MCP tool result, and it is not logged. The audit log records only the links' random ids (`links` on `approval.link_sent`, and `link` on the decision).
 - **The grant is taken from the signed token only.** Nothing in the form or the query string can point a link at a different grant.
 
 **Who decided.** With `require_sso: false`, holding the link is the whole authority: anyone who can read the message can decide, and the broker cannot tell who it was. The audit record then says `by: link:telegram` (or `link:slack`) and `auth: link`. Use this only where everyone in the channel is an approver. The broker logs a warning at start-up in this mode.
@@ -172,7 +174,7 @@ The session is a signed cookie: 10 minutes by default (`sso.session_seconds`), `
 
 Things a provider can do that the broker refuses rather than guess: a multi-tenant issuer such as Entra's `common` endpoint (the discovery document names a templated issuer, which does not match), a groups claim that is a string rather than a list, and Entra's "groups overage" (more than 200 groups, sent as a link instead of a list). Each of these is a failed match, never a pass.
 
-**Notifications.** Telegram uses the Bot API `sendMessage`; Slack uses an incoming webhook. The policy names the environment variable holding the bot token or webhook URL. A secret written into the policy file is refused at load, and the error does not repeat it. Both secrets travel inside the request URL, so failures are recorded as an exception class or HTTP status only, and the broker redacts them from `httpx2`'s request log lines. The justification is attacker-controlled: it is stripped of control and invisible characters, truncated, escaped (`parse_mode: HTML` for Telegram; `&`, `<`, `>` and backticks for Slack) and placed in a code block, so it cannot add a link, a mention or formatting. Telegram refuses inline URL buttons that are not public https, so the link is a button for a public https `public_url` and plain text otherwise (for example `http://127.0.0.1:8000` during development).
+**Notifications.** Telegram uses the Bot API `sendMessage`; Slack uses an incoming webhook. The policy names the environment variable holding the bot token or webhook URL. A secret written into the policy file is refused at load, and the error does not repeat it. Both secrets travel inside the request URL, so failures are recorded as an exception class or HTTP status only, and the broker redacts them from `httpx2`'s request log lines. The justification is attacker-controlled: it is stripped of control and invisible characters, truncated, escaped (`parse_mode: HTML` for Telegram; `&`, `<`, `>` and backticks for Slack) and placed in a code block, so it cannot add a link, a mention or formatting. Slack gets the request as a Block Kit section plus an actions block with the two buttons (`primary` and `danger`), with the same text as the notification fallback and no link in it.
 
 **Proven against a real provider.** `ACB_OIDC_LIVE=1 pytest tests/test_oidc_live.py` writes a Dex configuration with a random client secret and random passwords, starts `ghcr.io/dexidp/dex:v2.46.1` on a loopback port, and runs the broker under uvicorn. Every request is real HTTP, and Dex signs the ID tokens with keys it generates at start-up. CI runs it on every push.
 
@@ -189,11 +191,35 @@ Things a provider can do that the broker refuses rather than guess: a multi-tena
 
 If a notification fails, the agent's request still succeeds and the grant stays `pending`. The audit log gets `approval.notify_failed` with the channel and the reason. An approver can still decide with an API key.
 
+### Callback and interactive buttons
+
+Both are optional, both make the chat service call the broker, and both identify the person who pressed by their chat account rather than your identity provider. So both are refused together with `require_sso: true`, and each needs at least one approver with that account:
+
+```yaml
+approvals:
+  public_url: https://broker.example.com
+  notify:
+    - {type: telegram, bot_token_env: ACB_TG_APPROVALS_BOT, chat_id: "123456789", mode: callback,
+       webhook_secret_env: ACB_TG_WEBHOOK_SECRET}
+    - {type: slack, webhook_url_env: ACB_SLACK_WEBHOOK_URL, mode: interactive,
+       signing_secret_env: ACB_SLACK_SIGNING_SECRET}
+approvers:
+  tim: {telegram: {user_id: "123456789"}, slack: {user_id: U012AB3CD}}   # no API key needed
+```
+
+**Telegram `callback`: use a bot of its own.** The buttons carry `callback_data` (`a|<grant>|<mac>`, 61 bytes; the MAC is keyed from the broker's signing key and covers the decision, the grant and the channel) and Telegram posts each press to `{public_url}/approve/telegram/{channel}/webhook`. Telegram delivers updates either by webhook or to `getUpdates`, never both: **registering the webhook stops `getUpdates` for that bot**, so a bot token that another program long-polls (a chat assistant, a gateway) must not be used in this mode. Register it with `python -m acb.cli telegram-webhook policy.yaml telegram --set --dedicated-bot` (it refuses without `--dedicated-bot`, asks Telegram for `callback_query` updates only, and `--delete` undoes it). A press is accepted only with the webhook's secret token in `X-Telegram-Bot-Api-Secret-Token`, a valid MAC, from the configured chat, by a listed Telegram user id; then the message's single-use id is spent and the same `decide` runs. The broker answers the press and edits the message to say who decided, which removes the buttons.
+
+**Slack `interactive`.** The buttons carry an approval token (with `act`) in `value` instead of a URL. Turn on Interactivity in the Slack app that owns the incoming webhook and set its Request URL to `{public_url}/approve/slack/{channel}/interactive`. The broker checks Slack's `v0` signature over the raw body with the app's signing secret and refuses a timestamp more than 5 minutes off, then checks the token, that the button and the token agree, and that the Slack user id is listed. The message is replaced through the interaction's `response_url`, which the broker posts to only when it is `https://hooks.slack.com/...`. Someone who is not an approver gets a private reply and spends nothing.
+
+Both modes record `by: tim`, `auth: telegram` (or `slack`), `via: callback:telegram` (or `interactive:slack`) and the person's chat `user` id. A press from someone else is `approval.button_denied`; a bad signature, secret, MAC, chat or token is `approval.button_rejected`; a second press on a decided message is `approval.button_replayed`.
+
 **What this does not do.**
 
 - The token is in the URL path. It appears in the broker's access log, in any reverse proxy's log and in browser history. With `require_sso: false`, treat those logs as able to approve until the window closes.
-- Sign-in has been run against one real provider: Dex, in Docker, on this machine (`tests/test_oidc_live.py`, below). Google, Okta and Entra ID have not been tried; the table above follows their documentation. Telegram and Slack have been tested against in-process fakes only.
-- No Slack interactive buttons and no Telegram callback buttons: both need the broker to receive and verify callbacks from the service. The message is not edited after a decision.
+- Sign-in has been run against one real provider: Dex, in Docker, on this machine (`tests/test_oidc_live.py`, above). Google, Okta and Entra ID have not been tried; the table above follows their documentation.
+- Telegram accepted one real message with the two URL buttons (December 2026). Everything else about Telegram and Slack, including callback mode, the webhook, Slack's signatures and `response_url`, has been tested against in-process fakes only.
+- In `url` mode the message is not edited after a decision; its buttons lead to a page that says the request is decided. Approving takes two taps: one to open, one to confirm.
+- In callback and interactive modes the person is whoever controls the listed chat account. That is weaker than `require_sso`, which is why the two cannot be combined.
 - No retry of a failed notification, and no alert beyond the audit line and a log warning. One message goes to each configured channel; there are no per-approver direct messages.
 - No `acr` / MFA or `max_age` requirement, and no sign-out. A session cannot be revoked before it expires, except by removing the approver from the policy and restarting, or by changing the signing key. Group membership is read once, at sign-in.
 - `email` matching is exact and case-sensitive, and `email_verified` must be the boolean `true`. Prefer `sub` with providers that do not verify addresses.
@@ -345,7 +371,7 @@ Not done, or not verified:
 
 ## Diagrams
 
-![Architecture: an agent, directly or through the MCP server, asks the broker; the broker reaches AWS STS and IAM, the S3 audit bucket, a chat channel and an identity provider; a human approver decides](docs/diagrams/architecture.png)
+![Architecture: an agent, directly or through the MCP server, asks the broker; the broker reaches AWS STS and IAM, the S3 audit bucket, a chat channel with Approve and Deny buttons and an identity provider; a human approver decides](docs/diagrams/architecture.png)
 
 More in [`docs/diagrams`](docs/diagrams/README.md): [inside the broker](docs/diagrams/architecture-broker.png), [grant, use, revoke](docs/diagrams/sequence-grant.png), [a request that needs a human](docs/diagrams/sequence-approval.png), [the grant lifecycle](docs/diagrams/state-grant.png) and [the ECS deployment](docs/diagrams/deployment.png).
 
@@ -385,7 +411,8 @@ What's still open:
 - **The ECS template's PostgreSQL has been proven locally, not on RDS.** State now outlives a task (grants, nonces and the audit chain are in the database), but the RDS instance, its managed secret and its rotation have not been run in AWS.
 - **Over HTTP, the MCP server returns credentials in the tool result**, where the model and its transcript can see them. Keeping them out of context needs the local stdio server.
 - **The stdio MCP server signs in with AWS IAM or an API key.** OIDC works only over HTTP, where the caller's bearer token is passed through.
-- **Without `require_sso`, an approval link is a bearer token.** Whoever can read the chat message, an access log or the browser history can decide until the window closes. The token is in the URL path.
+- **Without `require_sso`, an approval link is a bearer token.** Whoever can read the chat message, an access log or the browser history can decide until the window closes. The token is in the URL path. A button link can make only its one decision.
+- **Telegram callback buttons need a bot of their own.** Registering the webhook stops `getUpdates` for that bot. The default URL buttons need neither.
 - **Approver sign-in has been run against one real provider, Dex in Docker.** Google, Okta and Entra ID are documented but not tried. There is no MFA (`acr`) requirement, no sign-out and no rate limit on `/approve/*`.
 - **`require_sso` governs links only.** An approver who keeps an API key can still use the key endpoints.
 

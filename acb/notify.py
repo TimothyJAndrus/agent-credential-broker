@@ -1,5 +1,17 @@
 """Tell a human that a grant is waiting: Telegram (Bot API) and Slack (incoming webhook).
 
+Each message carries two buttons, Approve and Deny.
+
+- ``url`` mode (the default, both services): each button opens its own signed, single-use
+  approval link (see approvals.py). Nothing comes back from the chat service, so the bot
+  needs no update polling and no webhook; a bot token shared with another program (one that
+  long-polls ``getUpdates``) keeps working for both.
+- Telegram ``callback`` mode: the buttons carry ``callback_data`` and Telegram delivers the
+  press to the broker's webhook. Setting a webhook stops ``getUpdates`` for that bot, so this
+  needs a bot of its own.
+- Slack ``interactive`` mode: the buttons carry a signed token in ``value`` and Slack posts
+  the press to the broker, signed with the app's signing secret.
+
 Three rules shape this module:
 
 - The bot token and the webhook URL are secrets, and both travel inside the request URL.
@@ -25,6 +37,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 KINDS = ("telegram", "slack")
+MODES = {"telegram": ("url", "callback"), "slack": ("url", "interactive")}
 TELEGRAM_API = "https://api.telegram.org"
 MAX_REASON = 600  # characters of the agent's text shown in a chat message
 _BOT_TOKEN = re.compile(r"^\d+:[A-Za-z0-9_-]+$")
@@ -65,6 +78,19 @@ class NotifierConfig:
     name: str  # the channel name written to the audit log, e.g. "telegram"
     secret_env: str  # NAME of the env var holding the bot token / webhook URL
     chat_id: str = ""  # telegram only
+    mode: str = "url"  # url | callback (telegram) | interactive (slack)
+    # NAME of the env var holding the Telegram webhook secret token (callback mode) or the
+    # Slack app's signing secret (interactive mode). Empty in url mode.
+    verify_env: str = ""
+
+
+@dataclass(frozen=True)
+class Buttons:
+    """What the Approve and Deny buttons carry: two URLs (url mode), two ``callback_data``
+    strings (Telegram callback mode) or two signed tokens (Slack interactive mode)."""
+
+    approve: str
+    deny: str
 
 
 @dataclass(frozen=True)
@@ -102,7 +128,7 @@ def button_allowed(url: str) -> bool:
         return "." in host and host != "localhost" and not host.endswith((".localhost", ".local", ".internal"))
 
 
-def telegram_payload(chat_id: str, ask: Ask, link: str) -> dict:
+def telegram_payload(chat_id: str, ask: Ask, buttons: Buttons, mode: str = "url") -> dict:
     """sendMessage body. parse_mode HTML, every dynamic value escaped; agent text sits in <pre>."""
 
     def e(s, limit=MAX_REASON):
@@ -123,10 +149,21 @@ def telegram_payload(chat_id: str, ask: Ask, link: str) -> dict:
         "parse_mode": "HTML",
         "link_preview_options": {"is_disabled": True},
     }
-    if button_allowed(link):
-        body["reply_markup"] = {"inline_keyboard": [[{"text": "Review request", "url": link}]]}
+    if mode == "callback":
+        row = [
+            {"text": "Approve", "callback_data": buttons.approve},
+            {"text": "Deny", "callback_data": buttons.deny},
+        ]
+        body["reply_markup"] = {"inline_keyboard": [row]}
+    elif button_allowed(buttons.approve) and button_allowed(buttons.deny):
+        row = [{"text": "Approve", "url": buttons.approve}, {"text": "Deny", "url": buttons.deny}]
+        body["reply_markup"] = {"inline_keyboard": [row]}
     else:
-        lines += ["", f"Review: {html.escape(link, quote=True)}"]
+        lines += [
+            "",
+            f"Approve: {html.escape(buttons.approve, quote=True)}",
+            f"Deny: {html.escape(buttons.deny, quote=True)}",
+        ]
     body["text"] = "\n".join(lines)
     return body
 
@@ -139,10 +176,10 @@ def slack_escape(text: str, limit: int = MAX_REASON) -> str:
     return clean(text, limit).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("`", "'")
 
 
-def slack_payload(ask: Ask, link: str) -> dict:
-    """Incoming-webhook body. Agent text is escaped and fenced, so mrkdwn inside it is not rendered."""
+def slack_text(ask: Ask) -> str:
+    """The request as mrkdwn. Agent text is escaped and fenced, so mrkdwn inside it is not rendered."""
     e = slack_escape
-    text = "\n".join(
+    return "\n".join(
         [
             "*Approval needed*",
             f"Agent: `{e(ask.agent, 100)}`",
@@ -151,25 +188,82 @@ def slack_payload(ask: Ask, link: str) -> dict:
             f"Grant: `{e(ask.grant_id, 80)}`",
             "The agent's stated reason. These are the agent's own words; nobody has checked them:",
             f"```\n{e(ask.justification)}\n```",
-            f"<{link}|Review request>",
         ]
     )
-    return {"text": text, "unfurl_links": False, "unfurl_media": False}
 
 
-def send(cfg: NotifierConfig, http, env: Mapping[str, str], ask: Ask, link: str) -> None:
-    """POST one notification. Raises NotifyError with a message that is safe to log and audit."""
+SLACK_ACTIONS = {"approve": "acb_approve", "deny": "acb_deny"}
+
+
+def slack_payload(ask: Ask, buttons: Buttons, mode: str = "url") -> dict:
+    """Incoming-webhook body: the request in a section block, then an actions block with two buttons.
+
+    url mode: each button opens its link. interactive mode: each button carries a signed token in
+    ``value`` and Slack posts the press to the broker. ``text`` is the notification fallback and holds
+    no link.
+    """
+    text = slack_text(ask)
+    elements = []
+    for verdict, label, style in (("approve", "Approve", "primary"), ("deny", "Deny", "danger")):
+        b = {
+            "type": "button",
+            "text": {"type": "plain_text", "text": label},
+            "style": style,
+            "action_id": SLACK_ACTIONS[verdict] + ("" if mode == "interactive" else "_link"),
+        }
+        if mode == "interactive":
+            b["value"] = getattr(buttons, verdict)
+        else:
+            b["url"] = getattr(buttons, verdict)
+        elements.append(b)
+    return {
+        "text": text,
+        "blocks": [
+            {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+            {"type": "actions", "block_id": "acb_decision", "elements": elements},
+        ],
+        "unfurl_links": False,
+        "unfurl_media": False,
+    }
+
+
+def bot_token(cfg: NotifierConfig, env: Mapping[str, str]) -> str:
     secret = env.get(cfg.secret_env, "")
     if not secret:
         raise NotifyError(f"environment variable {cfg.secret_env} is not set")
+    if not _BOT_TOKEN.match(secret):
+        raise NotifyError(f"environment variable {cfg.secret_env} does not hold a bot token")
+    _redact.secrets.add(secret)
+    return secret
+
+
+def telegram_call(http, token: str, method: str, body: dict) -> dict:
+    """One Bot API call. Raises NotifyError (never with the token in it); returns ``result``."""
+    try:
+        r = http.post(f"{TELEGRAM_API}/bot{token}/{method}", json=body)
+    except Exception as e:  # noqa: BLE001 (the message can contain the URL, which holds the token)
+        raise NotifyError(f"telegram {method} failed ({type(e).__name__})") from None
+    try:
+        doc = r.json()
+    except ValueError:
+        doc = None
+    if r.status_code != 200 or not isinstance(doc, dict) or doc.get("ok") is not True:
+        raise NotifyError(f"telegram {method} answered HTTP {r.status_code} without ok")
+    return doc.get("result")
+
+
+def send(cfg: NotifierConfig, http, env: Mapping[str, str], ask: Ask, buttons: Buttons) -> None:
+    """POST one notification. Raises NotifyError with a message that is safe to log and audit."""
     if cfg.kind == "telegram":
-        if not _BOT_TOKEN.match(secret):
-            raise NotifyError(f"environment variable {cfg.secret_env} does not hold a bot token")
-        url, body = f"{TELEGRAM_API}/bot{secret}/sendMessage", telegram_payload(cfg.chat_id, ask, link)
+        secret = bot_token(cfg, env)
+        url, body = f"{TELEGRAM_API}/bot{secret}/sendMessage", telegram_payload(cfg.chat_id, ask, buttons, cfg.mode)
     else:
+        secret = env.get(cfg.secret_env, "")
+        if not secret:
+            raise NotifyError(f"environment variable {cfg.secret_env} is not set")
         if not secret.startswith("https://") or any(c.isspace() for c in secret):
             raise NotifyError(f"environment variable {cfg.secret_env} does not hold an https webhook URL")
-        url, body = secret, slack_payload(ask, link)
+        url, body = secret, slack_payload(ask, buttons, cfg.mode)
     _redact.secrets.add(secret)
     try:
         r = http.post(url, json=body)
