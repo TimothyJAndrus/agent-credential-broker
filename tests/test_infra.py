@@ -194,13 +194,17 @@ def test_dockerfile_and_dockerignore():
     assert 'ENTRYPOINT ["uvicorn", "acb.app:app_from_env", "--factory"' in df
     assert df.index("USER 10001") < df.index("ENTRYPOINT")
     copies = re.findall(r"^COPY (.+)$", df, re.M)
-    assert copies == ["requirements.txt ./", "acb/ ./acb/"]  # no policy, key or data is copied in
+    # No policy, key or data is copied in; the one extra file is the public RDS CA bundle.
+    assert copies == ["requirements.txt ./", "acb/ ./acb/", "infra/certs/rds-global-bundle.pem /etc/acb/rds-ca.pem"]
     assert not re.search(r"^(ARG|ENV)\b.*(KEY|PEM|SECRET|TOKEN|PASSWORD)", df, re.M | re.I)
     ignore = (ROOT / ".dockerignore").read_text().split()
     assert "*" in ignore and "!acb/" in ignore and "!requirements.txt" in ignore
+    assert "!infra/certs/rds-global-bundle.pem" in ignore and "!infra/" not in ignore
 
 
-@pytest.mark.parametrize("script", ["deploy_ecs.sh", "teardown_ecs.sh", "docker_smoke.sh", "postgres_smoke.sh"])
+@pytest.mark.parametrize(
+    "script", ["deploy_ecs.sh", "teardown_ecs.sh", "docker_smoke.sh", "postgres_smoke.sh", "update_rds_ca.sh"]
+)
 def test_scripts_fail_fast_and_never_trace(script):
     text = (ROOT / "scripts" / script).read_text()
     assert text.startswith("#!/usr/bin/env bash\n") and "\nset -euo pipefail\n" in text
@@ -281,7 +285,7 @@ def test_task_reads_exactly_the_database_secret_and_gets_no_password_in_its_defi
     env = {e["Name"]: e["Value"] for e in env_entries(c)}
     url = env["ACB_DATABASE_URL"]["Sub"]
     assert url.startswith("postgresql://${Database.Endpoint.Address}:${Database.Endpoint.Port}/acb?")
-    assert "sslmode=require" in url and "@" not in url  # no user or password in the URL
+    assert "sslmode=verify-full&sslrootcert=/etc/acb/rds-ca.pem&" in url and "@" not in url  # no user or password
     assert env["ACB_DATABASE_CREDENTIALS"] == {"GetAtt": "Database.MasterUserSecret.SecretArn"}
     assert "ACB_DATABASE_URL" not in {s["Name"] for s in c["Secrets"]}
 

@@ -1,6 +1,6 @@
 # agent-credential-broker service image.
 #
-# Nothing secret is baked in: the policy and the signing key arrive at run time, as
+# Nothing secret is baked in (the RDS CA bundle is public): the policy and the signing key arrive at run time, as
 # files (ACB_POLICY, ACB_SIGNING_KEY) or as environment text (ACB_POLICY_YAML,
 # ACB_SIGNING_KEY_PEM). Runs as uid 10001 and needs only /data to be writable, so it
 # works with a read-only root filesystem (docker run --read-only, ECS readonlyRootFilesystem).
@@ -16,6 +16,9 @@ COPY requirements.txt ./
 RUN pip install -r requirements.txt
 
 COPY acb/ ./acb/
+# The RDS CA bundle, so the database connection can use sslmode=verify-full (see acb/dbtls.py).
+# Refresh with scripts/update_rds_ca.sh. Root-owned and read-only to the service user.
+COPY infra/certs/rds-global-bundle.pem /etc/acb/rds-ca.pem
 # Byte-compile now: the root filesystem is read-only at run time.
 RUN python -m compileall -q acb \
     && groupadd --system --gid 10001 acb \
