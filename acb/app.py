@@ -30,6 +30,7 @@ from .auth import AuthError, AwsIamVerifier, OidcVerifier
 from .backends.jwt_backend import JwtBackend
 from .backends.sts_backend import StsBackend
 from .dbcreds import credentials_from_env
+from .dbtls import check_database_tls
 from .envconfig import load_policy, signing_key_pem
 from .policy import Policy, evaluate
 from .scope import ScopeError, parse
@@ -352,6 +353,8 @@ def app_from_env() -> FastAPI:
     creds = credentials_from_env(os.environ, policy.sts_region)
     if creds is not None and not db_url:
         raise ValueError("ACB_DATABASE_CREDENTIALS is set but ACB_DATABASE_URL is not")
+    if db_url and (tls_warning := check_database_tls(db_url)):
+        log.warning(tls_warning)
     store = open_store(db_url, credentials=creds) if db_url else SqliteStore(str(data / "grants.db"))
     audit = PostgresAuditLog(store.pool) if isinstance(store, PostgresStore) else AuditLog(data / "audit.jsonl")
     sts = None

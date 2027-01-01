@@ -6,7 +6,8 @@ by default), so a password read once when the task starts would stop working at 
 rotation. Instead the broker's connection pool asks this object for the user name and
 password each time it opens a connection:
 
-  ACB_DATABASE_URL=postgresql://db.example.internal:5432/acb?sslmode=require   (no password)
+  ACB_DATABASE_URL=postgresql://db.example.internal:5432/acb?sslmode=verify-full&sslrootcert=/etc/acb/rds-ca.pem
+  (no password in it; see dbtls.py for the TLS settings)
   ACB_DATABASE_CREDENTIALS=<secret ARN or name>
 
 The secret must be the JSON object RDS writes: ``{"username": "...", "password": "..."}``.

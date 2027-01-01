@@ -749,11 +749,12 @@ Resources:
             - Name: ACB_CONFIG_VERSION
               Value: !Ref ConfigVersion
             # No password in the URL: user and password come from the RDS-managed secret.
-            # sslmode=require encrypts; it does not check the server certificate against the RDS CA.
+            # verify-full: the certificate must chain to the RDS CA bundle baked into the image and
+            # name this endpoint, so nothing else in the VPC can pose as the database.
             - !If
               - HasDatabase
               - Name: ACB_DATABASE_URL
-                Value: !Sub "postgresql://${Database.Endpoint.Address}:${Database.Endpoint.Port}/acb?sslmode=require&connect_timeout=5&application_name=acb"
+                Value: !Sub "postgresql://${Database.Endpoint.Address}:${Database.Endpoint.Port}/acb?sslmode=verify-full&sslrootcert=/etc/acb/rds-ca.pem&connect_timeout=5&application_name=acb"
               - !Ref "AWS::NoValue"
             - !If
               - HasDatabase

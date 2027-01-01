@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Local proof that the broker's state outlives its container, wired exactly as infra/ecs.yaml
-# wires it: ACB_DATABASE_URL with no password in it, TLS required, and the user and password
+# wires it: ACB_DATABASE_URL with no password in it, TLS with the server certificate verified
+# (sslmode=verify-full), and the user and password
 # read from a Secrets Manager secret shaped like the one RDS manages (ACB_DATABASE_CREDENTIALS).
 #
 #   scripts/postgres_smoke.sh [--image TAG] [--no-build]
 #
-# Starts PostgreSQL 17 with TLS on, a local Secrets Manager (moto server), and the broker image
-# read-only and non-root. Then:
+# Starts PostgreSQL 17 with TLS on (its certificate issued by a CA made for this run), a local
+# Secrets Manager (moto server), and the broker image read-only and non-root. Then:
+#   0. a connection that trusts the wrong CA (the RDS bundle baked into the image) or names the
+#      wrong host is refused, so verify-full really checks
 #   1. broker A issues a grant and leaves one pending; A is removed (a replaced ECS task)
 #   2. broker B sees both grants, introspects A's token as active, approves and picks up the
 #      pending one, and the audit chain verifies as one chain across A and B
@@ -63,14 +66,24 @@ print(K.generate().private_bytes(s.Encoding.PEM, s.PrivateFormat.PKCS8, s.NoEncr
 POLICY="$(sed -E "s/^(    key_sha256: )[0-9a-f]{64}$/\1$(sha "$API_KEY")/; s/^(  tim: \{key_sha256: )[0-9a-f]{64}\}$/\1$(sha "$APPROVER_KEY")}/" policy.example.yaml)"
 
 echo "== PostgreSQL 17 with TLS"
-openssl req -x509 -nodes -newkey rsa:2048 -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.crt" \
-  -subj '/CN=pg' -days 1 >/dev/null 2>&1
+# A CA for this run, and a server certificate from it that names the host "pg" only, the way an
+# RDS certificate names the instance endpoint. The brokers trust this CA with sslmode=verify-full.
+openssl req -x509 -nodes -newkey rsa:2048 -keyout "$TLS_DIR/ca.key" -out "$TLS_DIR/ca.crt" \
+  -subj '/CN=acb smoke CA' -days 1 >/dev/null 2>&1
+openssl req -nodes -newkey rsa:2048 -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.csr" \
+  -subj '/CN=pg' >/dev/null 2>&1
+printf 'subjectAltName=DNS:pg\n' > "$TLS_DIR/san.ext"
+openssl x509 -req -in "$TLS_DIR/server.csr" -CA "$TLS_DIR/ca.crt" -CAkey "$TLS_DIR/ca.key" -CAcreateserial \
+  -out "$TLS_DIR/server.crt" -days 1 -extfile "$TLS_DIR/san.ext" >/dev/null 2>&1
+rm -f -- "$TLS_DIR/ca.key"
 chmod 755 "$TLS_DIR"
-chmod 644 "$TLS_DIR/server.key" "$TLS_DIR/server.crt"
+chmod 644 "$TLS_DIR/server.key" "$TLS_DIR/server.crt" "$TLS_DIR/ca.crt"
+CA_IN="/etc/acb/smoke-ca.pem"
+DB_URL="postgresql://pg:5432/acb?sslmode=verify-full&sslrootcert=${CA_IN}&connect_timeout=5&application_name=acb"
 # PostgreSQL wants its key owned by the postgres user with mode 600. A non-root
 # host user can't chown to the container's uid, so the container copies the
 # files in as root before handing off to the image's normal entrypoint.
-docker run -d --name "$RUN-pg" --network "$NET" --network-alias pg \
+docker run -d --name "$RUN-pg" --network "$NET" --network-alias pg --network-alias pg-other \
   -e POSTGRES_USER=acb -e POSTGRES_DB=acb -e POSTGRES_PASSWORD="$PG_PASSWORD" \
   -v "$TLS_DIR:/tls-src:ro" \
   --entrypoint sh "$PG_IMAGE" -c '
@@ -93,6 +106,33 @@ if docker exec -e PGPASSWORD="$PG_PASSWORD" "$RUN-pg" psql "host=127.0.0.1 sslmo
   exit 1
 fi
 echo "a connection without TLS is refused"
+
+echo "== verify-full refuses the wrong CA and the wrong host name"
+# $1: URL. Exits 0 only if the connection succeeds; prints the libpq reason otherwise.
+try_connect() {
+  docker run --rm --network "$NET" --read-only --cap-drop ALL \
+    -v "$TLS_DIR/ca.crt:${CA_IN}:ro" -e PGUSER=acb -e PGPASSWORD="$PG_PASSWORD" \
+    --entrypoint python "$IMAGE" -c '
+import sys, psycopg
+try:
+    psycopg.connect(sys.argv[1]).close()
+except psycopg.OperationalError as e:
+    print(str(e).strip().splitlines()[-1]); sys.exit(1)' "$1"
+}
+if WHY="$(try_connect "postgresql://pg:5432/acb?sslmode=verify-full&sslrootcert=/etc/acb/rds-ca.pem&connect_timeout=5")"; then
+  echo "error: a server certificate from a CA outside the RDS bundle was accepted" >&2
+  exit 1
+fi
+echo "trusting only the RDS bundle: refused ($WHY)"
+[[ "$WHY" == *"certificate verify failed"* ]]
+if WHY="$(try_connect "postgresql://pg-other:5432/acb?sslmode=verify-full&sslrootcert=${CA_IN}&connect_timeout=5")"; then
+  echo "error: a certificate for pg was accepted on the host name pg-other" >&2
+  exit 1
+fi
+echo "right CA, wrong host name: refused ($WHY)"
+[[ "$WHY" == *"does not match"* ]]
+try_connect "$DB_URL" >/dev/null
+echo "right CA, right host name: connected"
 
 echo "== Secrets Manager (moto server), holding an RDS-shaped secret"
 docker run -d --name "$RUN-sm" --network "$NET" --network-alias sm -p 127.0.0.1::5000 "$MOTO_IMAGE" >/dev/null
@@ -126,7 +166,8 @@ start_broker() {
     -p 127.0.0.1::8000 \
     -e ACB_POLICY_YAML="$POLICY" \
     -e ACB_SIGNING_KEY_PEM="$SIGNING_PEM" \
-    -e ACB_DATABASE_URL="postgresql://pg:5432/acb?sslmode=require&connect_timeout=5&application_name=acb" \
+    -v "$TLS_DIR/ca.crt:${CA_IN}:ro" \
+    -e ACB_DATABASE_URL="$DB_URL" \
     -e ACB_DATABASE_CREDENTIALS="$SECRET_ARN" \
     -e AWS_ENDPOINT_URL_SECRETS_MANAGER="http://sm:5000" \
     -e AWS_REGION=us-west-2 -e AWS_ACCESS_KEY_ID=testing -e AWS_SECRET_ACCESS_KEY=testing \
@@ -155,6 +196,10 @@ PENDING="$(ask '{"action":"write","resource":"s3://acme-data/outbox/r.json","ttl
   | json 'd["grant"]["id"]')"
 HEAD_A="$(curl -fsS "$URL/healthz" | json 'd["audit_head"]')"
 echo "issued one grant, left one pending; audit head ${HEAD_A:0:12}..."
+if grep -q "database TLS:" < <(docker logs "$RUN-a" 2>&1); then
+  echo "error: broker A warned about its database TLS settings" >&2
+  exit 1
+fi
 echo "TLS on the broker's connection: $(docker exec "$RUN-pg" psql -U acb -d acb -tAc \
   "SELECT bool_and(s.ssl) FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'acb'")"
 docker rm -f "$RUN-a" >/dev/null
@@ -175,8 +220,9 @@ curl -fsS -X POST "$URL/v1/approvals/$PENDING/approve" -H "X-Approver-Key: $APPR
 STATE="$(curl -fsS -X POST "$URL/v1/grants/$PENDING/credentials" -H "X-Agent-Key: $API_KEY" | json 'd["grant"]["state"]')"
 echo "approved and picked up on B: $STATE"
 [[ "$STATE" == issued ]]
-VERIFY="$(docker run --rm --network "$NET" --read-only --cap-drop ALL --entrypoint python "$IMAGE" \
-  -m acb.cli verify-audit --database-url "postgresql://acb:${PG_PASSWORD}@pg:5432/acb?sslmode=require")"
+VERIFY="$(docker run --rm --network "$NET" --read-only --cap-drop ALL -v "$TLS_DIR/ca.crt:${CA_IN}:ro" \
+  --entrypoint python "$IMAGE" \
+  -m acb.cli verify-audit --database-url "postgresql://acb:${PG_PASSWORD}@pg:5432/acb?sslmode=verify-full&sslrootcert=${CA_IN}")"
 echo "verify-audit (one chain, both brokers): $VERIFY"
 [[ "$VERIFY" == OK:* ]]
 docker rm -f "$RUN-b" >/dev/null
