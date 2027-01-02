@@ -167,6 +167,11 @@ class SqliteStore(_Base):
         cur = self._q("INSERT OR IGNORE INTO nonces VALUES (?, ?)", (nonce, now + ttl))
         return cur.rowcount == 1
 
+    def nonce_active(self, nonce: str) -> bool:
+        """True if ``nonce`` was recorded and has not expired. Reads only."""
+        cur = self._q("SELECT 1 FROM nonces WHERE id = ? AND expires_at >= ?", (nonce, self.clock()))
+        return cur.fetchone() is not None
+
 
 class PostgresStore(_Base):
     def __init__(self, dsn: str, clock=time.time, min_size: int = 1, max_size: int = 10, credentials=None):
@@ -235,6 +240,11 @@ class PostgresStore(_Base):
         self._q("DELETE FROM nonces WHERE expires_at < %s", (now,))
         _, n = self._q("INSERT INTO nonces VALUES (%s, %s) ON CONFLICT DO NOTHING", (nonce, now + ttl))
         return n == 1
+
+    def nonce_active(self, nonce: str) -> bool:
+        """True if ``nonce`` was recorded and has not expired. Reads only."""
+        rows, _ = self._q("SELECT 1 FROM nonces WHERE id = %s AND expires_at >= %s", (nonce, self.clock()))
+        return bool(rows)
 
 
 Store = SqliteStore  # backwards-compatible name

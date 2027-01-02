@@ -17,6 +17,19 @@ The issuer must be https. The one exception is an issuer on a loopback address o
 plain http (a provider running on this machine for development and tests); then every
 endpoint in its discovery document must be on that same origin.
 
+Multi-factor sign-in. OIDC has no single "MFA happened" claim, so the policy names what
+its provider sends (see ``check_assurance``):
+
+- ``require_acr``: the ID token's ``acr`` (authentication context class) must be one of these
+  values. They are also sent as ``acr_values``, asking the provider to step up.
+- ``require_amr``: the ID token's ``amr`` (authentication methods) list must contain at
+  least one of these values, such as ``mfa``, ``otp`` or ``hwk``.
+- ``max_auth_age``: the sign-in must have happened in the last N seconds (``auth_time``),
+  so a provider session from this morning does not count. Sent as ``max_age``.
+
+Each one set must hold. The provider's answer is the only evidence: the broker cannot see a
+second factor itself, so a provider that claims ``amr: ["mfa"]`` without doing it defeats this.
+
 The client secret is read from the environment variable the policy names. It is sent to
 the provider's token endpoint and appears nowhere else.
 """
@@ -51,6 +64,13 @@ class SsoConfig:
     scopes: tuple[str, ...] = ("openid", "email")
     session_seconds: int = 600
     groups_claim: str = "groups"  # where ``group`` identities are looked up in the ID token
+    require_acr: tuple[str, ...] = ()  # ID token ``acr`` must be one of these (sent as acr_values)
+    require_amr: tuple[str, ...] = ()  # ID token ``amr`` must contain at least one of these
+    max_auth_age: int = 0  # seconds since ``auth_time``; 0 = not checked (sent as max_age)
+
+    @property
+    def requires_mfa(self) -> bool:
+        return bool(self.require_acr or self.require_amr)
 
 
 def origin(url: str) -> str:
@@ -169,6 +189,10 @@ class OidcClient:
             "code_challenge": pkce_challenge(verifier),
             "code_challenge_method": "S256",
         }
+        if self.cfg.require_acr:
+            q["acr_values"] = " ".join(self.cfg.require_acr)
+        if self.cfg.max_auth_age:
+            q["max_age"] = str(self.cfg.max_auth_age)
         endpoint = self.discovery()["authorization_endpoint"]
         return endpoint + ("&" if "?" in endpoint else "?") + urlencode(q)
 
@@ -248,6 +272,57 @@ class OidcClient:
         if not isinstance(got, str) or not hmac.compare_digest(got.encode(), nonce.encode()):
             raise SsoError("the ID token does not belong to this sign-in (nonce mismatch)")
         return claims
+
+    def check_assurance(self, claims: Mapping) -> dict:
+        """Enforce ``require_acr``, ``require_amr`` and ``max_auth_age`` on verified claims.
+
+        Returns what the provider said (``acr``, ``amr``, ``auth_time``) for the audit record.
+        Raises SsoError naming the first requirement that is not met.
+        """
+        cfg = self.cfg
+        seen: dict = {}
+        acr = claims.get("acr")
+        if isinstance(acr, str):
+            seen["acr"] = acr[:200]
+        amr = claims.get("amr")
+        methods = [m for m in amr if isinstance(m, str)] if isinstance(amr, list) else []
+        if methods:
+            seen["amr"] = [m[:50] for m in methods[:10]]
+        auth_time = claims.get("auth_time")
+        if isinstance(auth_time, (int, float)) and not isinstance(auth_time, bool):
+            seen["auth_time"] = int(auth_time)
+        if cfg.require_acr and not (isinstance(acr, str) and acr in cfg.require_acr):
+            got = f"acr {acr!r}" if isinstance(acr, str) else "no acr claim"
+            raise SsoError(
+                f"multi-factor sign-in required: the provider sent {got[:120]}, not one of the required values"
+            )
+        if cfg.require_amr and not set(methods) & set(cfg.require_amr):
+            got = f"amr {methods[:10]}" if methods else "no amr claim"
+            raise SsoError(
+                f"multi-factor sign-in required: the provider sent {got[:120]}, with none of the required methods"
+            )
+        if cfg.max_auth_age:
+            if "auth_time" not in seen:
+                raise SsoError("the provider sent no auth_time, so the sign-in's age cannot be checked")
+            age = self.clock() - seen["auth_time"]
+            if age > cfg.max_auth_age + SKEW or age < -SKEW:
+                raise SsoError(f"the sign-in is too old ({int(age)} s; at most {cfg.max_auth_age} s): sign in again")
+        return seen
+
+    def end_session_url(self) -> str | None:
+        """The provider's sign-out page (``end_session_endpoint``), if it publishes one."""
+        try:
+            end = str(self.discovery().get("end_session_endpoint") or "")
+        except SsoError:
+            return None
+        if not end:
+            return None
+        ok = end.startswith("https://") or (
+            loopback_http(self.cfg.issuer) and origin(end) == origin(self.cfg.issuer) and end.startswith("http://")
+        )
+        if not ok:
+            return None
+        return end + ("&" if "?" in end else "?") + urlencode({"client_id": self.cfg.client_id})
 
     @staticmethod
     def _pick(keys: jwt.PyJWKSet, kid):

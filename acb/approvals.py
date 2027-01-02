@@ -12,7 +12,9 @@ was sent to and a random id, and expires when the grant's approval window closes
   ``decide`` the ``X-Approver-Key`` endpoints use runs, with its compare-and-set state
   change and its audit events.
 - With ``approvals.require_sso: true`` the POST also needs a signed-in approver (see
-  ``sso.py``) and a CSRF token. Without it, holding the link is the whole authority,
+  ``sso.py``, including the optional multi-factor requirement) and a CSRF token. A signed-in
+  approver can sign out (``POST /approve/sso/logout``); the session is then dead on the
+  broker too, not just deleted from that browser. Without it, holding the link is the whole authority,
   and the audit record says ``by: link:<channel>``.
 
 Buttons. Each message has two buttons, Approve and Deny. In ``url`` mode (the default) each
@@ -70,6 +72,7 @@ SESSION_COOKIE = "acb_approver"
 FLOW_COOKIE = "acb_sso_flow"
 COOKIE_PATH = "/approve"
 FLOW_SECONDS = 600
+SKEW_SECONDS = 60  # kept past a session's expiry when recording it as ended
 MAX_FORM = 8192
 MAX_CALLBACK = 65536  # bytes of a Telegram update or a Slack interaction payload
 SLACK_SKEW = 300  # seconds a Slack request timestamp may differ from the broker's clock
@@ -201,6 +204,9 @@ def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) ->
             "scopes",
             "session_seconds",
             "groups_claim",
+            "require_acr",
+            "require_amr",
+            "max_auth_age",
             *_SECRET_KEYS,  # reported by _env_name below, with the right message
         }
         if unknown:
@@ -224,7 +230,29 @@ def parse_config(doc: dict, oidc_rules=(), warnings: list[str] | None = None) ->
         if not isinstance(groups_claim, str) or not _CLAIM_NAME.match(groups_claim):
             raise ApprovalConfigError("approvals.sso.groups_claim must be a claim name such as groups")
         secret_env = _env_name(s, "client_secret_env", "approvals.sso", required=False)
-        sso = SsoConfig(issuer, client_id, secret_env, tuple(scopes), session, groups_claim)
+        mfa = {}
+        for key in ("require_acr", "require_amr"):
+            vals = s.get(key, [])
+            if not isinstance(vals, list) or not all(isinstance(v, str) and v and v.strip() == v for v in vals):
+                raise ApprovalConfigError(f"approvals.sso.{key} must be a list of exact, non-empty strings")
+            if any(" " in v for v in vals):
+                raise ApprovalConfigError(f"approvals.sso.{key} values must not contain spaces")
+            mfa[key] = tuple(vals)
+        max_auth_age = s.get("max_auth_age", 0)
+        if (
+            isinstance(max_auth_age, bool)
+            or not isinstance(max_auth_age, int)
+            or not (max_auth_age == 0 or 60 <= max_auth_age <= 86400)
+        ):
+            raise ApprovalConfigError("approvals.sso.max_auth_age must be 0 (off) or between 60 and 86400 seconds")
+        sso = SsoConfig(
+            issuer, client_id, secret_env, tuple(scopes), session, groups_claim, **mfa, max_auth_age=max_auth_age
+        )
+        if require_sso and not sso.requires_mfa:
+            warnings.append(
+                "approvals.sso sets neither require_acr nor require_amr: approvers need only their provider "
+                "password, not a second factor"
+            )
         if plain_http:
             raise ApprovalConfigError("approvals.public_url must be https when approvals.sso is set")
         for agent, rule in oidc_rules:
@@ -437,6 +465,15 @@ def render_request(
     )
 
 
+def render_signout(csrf: str) -> str:
+    """The sign-out form shown to a signed-in approver. Needs the session's CSRF token."""
+    return (
+        f'<form method="post" action="{COOKIE_PATH}/sso/logout">'
+        f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
+        '<button type="submit">Sign out</button></form>'
+    )
+
+
 class _Stop(Exception):
     def __init__(self, status: int, title: str, text: str):
         self.response = _message(status, title, text)
@@ -539,11 +576,20 @@ class ApprovalLinks:
         if not raw or self.oidc is None:
             return None
         try:
-            claims = self.signer.verify(SESSION_AUD, raw, require=("sub", "csrf"))
+            claims = self.signer.verify(SESSION_AUD, raw, require=("sub", "csrf", "sid"))
         except jwt.InvalidTokenError:
             return None
         # The name must still be an approver with an SSO identity in the policy loaded now.
-        return claims if claims["sub"] in self.approver_names else None
+        if claims["sub"] not in self.approver_names:
+            return None
+        # A session whose MFA evidence no longer meets the policy loaded now (MFA was turned on
+        # after this person signed in) must sign in again.
+        if self.oidc.cfg.requires_mfa and not claims.get("mfa"):
+            return None
+        # Signed out: the cookie may still exist somewhere (another tab, a copy), but it is dead.
+        if self.store.nonce_active(f"sso-session-ended:{claims['sid']}"):
+            return None
+        return claims
 
     def _cookie(self, resp, name: str, value: str, max_age: int) -> None:
         resp.set_cookie(
@@ -579,6 +625,8 @@ class ApprovalLinks:
         if self.oidc and session is None:
             login = html.escape(f"{COOKIE_PATH}/{token}/login")
             body += f'<p><a href="{login}">Sign in</a> first to have the decision recorded under your name.</p>'
+        if session is not None:
+            body += render_signout(session["csrf"])
         return _page(200, "Approval needed", body)
 
     def post(self, request: Request, token: str, form: dict[str, str]):
@@ -607,6 +655,7 @@ class ApprovalLinks:
                 return _message(403, "Refused", "This form was not sent from the broker's own page.")
             who, how = session["sub"], "sso"
             person = {"user": session["user"]} if isinstance(session.get("user"), str) and session["user"] else {}
+            person.update(session=session["sid"], mfa=bool(session.get("mfa")))
         else:
             # No sign-in configured: possession of the link is the authority, and the record says so.
             who, how, person = f"link:{channel}", "link", {}
@@ -677,14 +726,56 @@ class ApprovalLinks:
             resp = _message(403, "Not an approver", "You are signed in, but the policy does not list you.")
             resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
             return resp
-        self.audit.write("approval.sso_login", by=name, **ident)
+        try:
+            assurance = self.oidc.check_assurance(claims)
+        except SsoError as e:
+            self.audit.write("approval.sso_mfa_refused", reason=str(e), by=name, **ident)
+            resp = _message(403, "Multi-factor sign-in required", str(e))
+            resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
+            return resp
+        sid = secrets.token_urlsafe(16)
+        mfa = self.oidc.cfg.requires_mfa
+        self.audit.write("approval.sso_login", by=name, session=sid, mfa=mfa, **ident, **assurance)
         # The destination comes from the signed cookie this broker set, never from the request.
         resp = RedirectResponse(f"{self.cfg.public_url}{COOKIE_PATH}/{flow['link']}", status_code=303)
         resp.headers["Cache-Control"] = "no-store"
         ttl = self.oidc.cfg.session_seconds
-        session = self.signer.sign(SESSION_AUD, self.clock() + ttl, sub=name, user=user, csrf=secrets.token_urlsafe(24))
+        session = self.signer.sign(
+            SESSION_AUD, self.clock() + ttl, sub=name, user=user, csrf=secrets.token_urlsafe(24), sid=sid, mfa=mfa
+        )
         self._cookie(resp, SESSION_COOKIE, session, ttl)
         resp.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
+        return resp
+
+    def logout(self, request: Request, form: dict[str, str]):
+        """End this browser's approver session, on the broker as well as in the browser.
+
+        The session cookie is a signed token, so deleting it from one browser would leave any copy
+        working until it expires. Its id is recorded as ended instead, and ``_session`` refuses it.
+        """
+        if self.oidc is None:
+            raise _Stop(404, "Not found", "Sign-in is not configured on this broker.")
+        origin = request.headers.get("origin")
+        if origin and origin != self.origin:
+            self.audit.write("approval.sso_logout_rejected", reason="cross-origin POST")
+            return _message(403, "Refused", "This form was not sent from the broker's own page.")
+        session = self._session(request)
+        if session is not None:
+            if not hmac.compare_digest(form.get("csrf", "").encode(), session["csrf"].encode()):
+                self.audit.write("approval.sso_logout_rejected", reason="CSRF token mismatch", by=session["sub"])
+                return _message(403, "Refused", "This form was not sent from the broker's own page.")
+            left = max(float(session["exp"]) - self.clock(), 0) + SKEW_SECONDS
+            self.store.use_nonce(f"sso-session-ended:{session['sid']}", left)
+            self.audit.write("approval.sso_logout", by=session["sub"], session=session["sid"])
+        body = "<p>You are signed out of the broker. Approval links need a new sign-in.</p>"
+        end = self.oidc.end_session_url()
+        if end:
+            body += (
+                f'<p>You may still be signed in at your identity provider. <a href="{html.escape(end)}">'
+                "Sign out there too</a>.</p>"
+            )
+        resp = _page(200, "Signed out", body)
+        resp.delete_cookie(SESSION_COOKIE, path=COOKIE_PATH, secure=self.secure, httponly=True, samesite="lax")
         return resp
 
     # -- button presses delivered by the chat service --------------------------------------
@@ -936,6 +1027,14 @@ def install(app, policy, store, audit, jwt_backend, decide, clock, run_async, ht
     @app.get(f"{COOKIE_PATH}/sso/callback", include_in_schema=False)
     def approval_sso_callback(request: Request):
         return guarded(links.callback, request)
+
+    @app.post(f"{COOKIE_PATH}/sso/logout", include_in_schema=False)
+    async def approval_sso_logout(request: Request):
+        try:
+            form = await _read_form(request)
+        except _Stop as s:
+            return s.response
+        return await run_in_threadpool(guarded, links.logout, request, form)
 
     @app.get(COOKIE_PATH + "/{token}/login", include_in_schema=False)
     def approval_login(token: str):

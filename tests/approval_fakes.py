@@ -100,6 +100,7 @@ class FakeIdp:
         assert q["code_challenge_method"] == "S256" and len(q["code_challenge"]) == 43
         assert len(q["state"]) >= 20 and len(q["nonce"]) >= 20
         assert q["redirect_uri"] == f"{PUBLIC}/approve/sso/callback"
+        self.last_authorize = q
         code = secrets.token_urlsafe(16)
         self.codes[code] = {"challenge": q["code_challenge"], "nonce": q["nonce"], "user": dict(self.user)}
         return f"{q['redirect_uri']}?code={code}&state={q['state']}"
