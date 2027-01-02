@@ -112,6 +112,15 @@ def test_nonce_is_single_use_across_instances(cluster):
     assert not s2.use_nonce("sigv4:abc", 600)
 
 
+def test_an_ended_approver_session_is_seen_by_every_instance(cluster):
+    """Sign-out on one instance must end the session on all of them (they share the nonces table)."""
+    s1, s2 = cluster[0][1], cluster[1][1]
+    assert not s2.nonce_active("sso-session-ended:abc")
+    assert s1.use_nonce("sso-session-ended:abc", 600)
+    assert s2.nonce_active("sso-session-ended:abc") and cluster[2][1].nonce_active("sso-session-ended:abc")
+    assert s2.use_nonce("sso-session-ended:old", -1) and not s1.nonce_active("sso-session-ended:old")  # expired
+
+
 def test_approval_link_decides_once_across_instances(tmp_path):
     """Ten links, each clicked on all three instances at once: one decision per grant, the rest are 410."""
     import httpx2

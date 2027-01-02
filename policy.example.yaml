@@ -31,6 +31,9 @@ approvers:
 #     client_id: 1234567890-abc.apps.googleusercontent.com
 #     client_secret_env: ACB_OIDC_CLIENT_SECRET   # omit for a public client
 #     session_seconds: 600                    # how long a sign-in lasts (60..3600)
+#     require_amr: [otp, hwk, mfa]            # MFA: the ID token's amr must contain one of these (what your provider sends)
+#     # require_acr: [gold]                   # or: acr must be one of these (also sent as acr_values)
+#     # max_auth_age: 300                     # the sign-in itself must be this recent (auth_time; sent as max_age)
 #   notify:                                   # each message has Approve and Deny buttons
 #     - {type: telegram, bot_token_env: ACB_TELEGRAM_BOT_TOKEN, chat_id: "123456789"}
 #     - {type: slack, webhook_url_env: ACB_SLACK_WEBHOOK_URL}

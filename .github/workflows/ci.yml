@@ -29,6 +29,8 @@ jobs:
         run: pytest -v
       - name: Approver sign-in against a real OIDC provider (Dex in Docker)
         run: ACB_OIDC_LIVE=1 pytest tests/test_oidc_live.py -v
+      - name: Approver MFA (TOTP) and sign-out against a real provider (Keycloak in Docker)
+        run: ACB_OIDC_LIVE=1 pytest tests/test_oidc_keycloak_live.py -v
       - run: python -m acb.cli check-policy policy.example.yaml
       - run: cfn-lint infra/sts-backend.yaml
       - run: cfn-lint infra/ecs.yaml

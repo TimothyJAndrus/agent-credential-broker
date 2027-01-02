@@ -154,6 +154,31 @@ The session is a signed cookie: 10 minutes by default (`sso.session_seconds`), `
 
 `require_sso` governs links. An approver who still has a `key_sha256` can use the API-key endpoints as before; remove the key to make SSO the only way in.
 
+**Multi-factor sign-in.** OIDC has no single "a second factor happened" claim, so you name what your provider sends, and the broker refuses a sign-in that does not show it:
+
+```yaml
+  sso:
+    issuer: https://keycloak.example.com/realms/acme
+    client_id: acb-approvals
+    client_secret_env: ACB_OIDC_CLIENT_SECRET
+    require_amr: [otp, hwk, mfa]      # the ID token's amr list must contain at least one of these
+    require_acr: [gold]               # the ID token's acr must be one of these; also sent as acr_values
+    max_auth_age: 300                 # the sign-in itself must be under 5 minutes old (auth_time); sent as max_age
+```
+
+Each setting you give must hold; set one or more. `amr` and `acr` values are exact strings: `MFA` is not `mfa`, a string is not a one-item list, and the right word in the wrong claim does not count. `max_auth_age` needs `auth_time` in the token and refuses a sign-in older than the limit (plus 60 s of clock skew), so a provider session from this morning does not stand in for a fresh one. A refused sign-in gets `403` and an `approval.sso_mfa_refused` audit line with the approver's name and what the provider actually sent, which is also the easiest way to find out what your provider puts in `amr` and `acr`. A successful one writes `mfa: true` and the provider's `amr`, `acr` and `auth_time` on `approval.sso_login`, and `mfa` plus the session id on the decision. Turning MFA on invalidates sessions that were started without it. With `require_sso: true` and neither `require_amr` nor `require_acr`, the broker warns at start-up that approvers need only a password.
+
+The broker cannot see the second factor itself. It trusts the provider's signed statement, so this is only as good as the provider's claim. Which claims providers send:
+
+| Provider | What to require | Tried here |
+|---|---|---|
+| Keycloak | `require_amr: [otp]` (or `webauthn`, `hwk`) with the AMR protocol mapper on the client and a reference value on each login step. Set each step's `default.reference.maxAge` too (the test uses 3600): left at 0, a step done more than a moment before the token is issued drops out of `amr`, so an approver who takes a few seconds to type the code gets `amr: [otp]` or nothing, which CI caught. `require_acr` with Keycloak's level-of-authentication flow also works in principle | **Yes**, live, with TOTP (below) |
+| Okta | `amr` in the ID token (`mfa`, `otp`, `hwk`, ...) per Okta's documentation, or an `acr` value from an authentication policy | No |
+| Microsoft Entra ID | Enforce MFA with Conditional Access. Whether `amr` appears in an ID token depends on the token version; check the `approval.sso_mfa_refused` line before relying on it | No |
+| Google | Google ID tokens carry neither `amr` nor `acr`. Enforce 2-Step Verification in the Google Workspace admin console instead; the broker cannot check it | No |
+
+**Sign-out.** A signed-in approver sees a **Sign out** button on the request page (`POST /approve/sso/logout`, with the page's CSRF token and an `Origin` check). The session cookie is a signed token, so deleting it from one browser would leave any copy, in another tab or in a thief's hands, working until it expires. Sign-out instead records the session id as ended, in the same store as the replay nonces (so on PostgreSQL every instance sees it at once), and the broker refuses that session everywhere from then on, writing `approval.sso_logout`. If the provider publishes an `end_session_endpoint`, the signed-out page links to it, because the provider's own session is separate and the next sign-in may skip its password form otherwise.
+
 **Identity providers.** Any OpenID Connect provider with a discovery document works. The issuer must be https; the one exception is a provider on a loopback address (`http://127.0.0.1:5556/dex`), for development and tests, and then every endpoint it advertises must be on that same origin.
 
 | Provider | `issuer` | Register | Who to list |
@@ -175,6 +200,16 @@ The session is a signed cookie: 10 minutes by default (`sso.session_seconds`), `
 Things a provider can do that the broker refuses rather than guess: a multi-tenant issuer such as Entra's `common` endpoint (the discovery document names a templated issuer, which does not match), a groups claim that is a string rather than a list, and Entra's "groups overage" (more than 200 groups, sent as a link instead of a list). Each of these is a failed match, never a pass.
 
 **Notifications.** Telegram uses the Bot API `sendMessage`; Slack uses an incoming webhook. The policy names the environment variable holding the bot token or webhook URL. A secret written into the policy file is refused at load, and the error does not repeat it. Both secrets travel inside the request URL, so failures are recorded as an exception class or HTTP status only, and the broker redacts them from `httpx2`'s request log lines. The justification is attacker-controlled: it is stripped of control and invisible characters, truncated, escaped (`parse_mode: HTML` for Telegram; `&`, `<`, `>` and backticks for Slack) and placed in a code block, so it cannot add a link, a mention or formatting. Slack gets the request as a Block Kit section plus an actions block with the two buttons (`primary` and `danger`), with the same text as the notification fallback and no link in it.
+
+**MFA and sign-out, proven against Keycloak.** `ACB_OIDC_LIVE=1 pytest tests/test_oidc_keycloak_live.py` starts `quay.io/keycloak/keycloak:26.4` on a loopback port and creates a realm through the admin API with random passwords, a random client secret and a random TOTP seed. `tim` has a TOTP authenticator; `pat` has only a password; both are listed approvers, and the policy says `require_amr: [otp]`. The test fills in Keycloak's own login and one-time-code forms, computing each code from the seed with RFC 6238 as an authenticator app would. CI runs it on every push.
+
+| Live test | What it proves |
+|---|---|
+| `totp_sign_in_meets_require_amr_and_the_decision_records_it` | Password plus a real one-time code; Keycloak's ID token says `amr: [pwd, otp]`; the approval is recorded with `mfa: true` and the session id. |
+| `password_only_approver_is_refused_by_require_amr` | A listed approver who signs in with only a password (`amr: [pwd]`) gets `403` and `approval.sso_mfa_refused`; the grant stays pending. |
+| `wrong_one_time_code_never_reaches_the_broker` | Keycloak keeps the user on its form; the broker sees no callback. |
+| `sign_out_ends_the_session_on_the_broker_and_offers_keycloaks_sign_out` | Signed in by someone slow to type the code (the next 30 s window), still `amr: [pwd, otp]`. After sign-out, the same browser and a copy of its cookies both get `401` on the page and on the decision; the page links to Keycloak's `end_session_endpoint`, which answers. |
+| `max_auth_age_makes_keycloak_ask_again_after_the_window` | The broker sends `max_age`; once it has passed, Keycloak shows its login form again instead of reusing its session. |
 
 **Proven against a real provider.** `ACB_OIDC_LIVE=1 pytest tests/test_oidc_live.py` writes a Dex configuration with a random client secret and random passwords, starts `ghcr.io/dexidp/dex:v2.46.1` on a loopback port, and runs the broker under uvicorn. Every request is real HTTP, and Dex signs the ID tokens with keys it generates at start-up. CI runs it on every push.
 
@@ -414,7 +449,8 @@ What's still open:
 - **The stdio MCP server signs in with AWS IAM or an API key.** OIDC works only over HTTP, where the caller's bearer token is passed through.
 - **Without `require_sso`, an approval link is a bearer token.** Whoever can read the chat message, an access log or the browser history can decide until the window closes. The token is in the URL path. A button link can make only its one decision.
 - **Telegram callback buttons need a bot of their own.** Registering the webhook stops `getUpdates` for that bot. The default URL buttons need neither.
-- **Approver sign-in has been run against one real provider, Dex in Docker.** Google, Okta and Entra ID are documented but not tried. There is no MFA (`acr`) requirement, no sign-out and no rate limit on `/approve/*`.
+- **Approver sign-in has been run against two real providers in Docker: Dex, and Keycloak with TOTP for MFA.** Google, Okta and Entra ID are documented but not tried. MFA is whatever the provider's signed `amr`/`acr` says; Google sends neither, so the broker cannot require MFA there. There is no rate limit on `/approve/*`.
+- **Sign-out ends the broker's session, not the provider's.** The signed-out page links to the provider's `end_session_endpoint` when it has one; following it is up to the person.
 - **`require_sso` governs links only.** An approver who keeps an API key can still use the key endpoints.
 - **Database TLS is only as strict as `ACB_DATABASE_URL` says.** The ECS template uses `sslmode=verify-full` with the RDS CA bundle in the image, and the broker warns at start-up when a non-local URL uses anything weaker, but it does not refuse to run. The bundle is a copy: when AWS adds a CA, run `scripts/update_rds_ca.sh` and rebuild.
 - **A new database connection can fail once for up to 60 seconds after a password rotation**, while the cached secret is still the old one. The next attempt reads the new secret.
@@ -429,8 +465,8 @@ Done so far:
 - v0.5: approvals by signed, single-use link over Slack and Telegram, with approver SSO; the audit head export to S3 Object Lock; the container image and the ECS template.
 - v0.6: approver sign-in against a real OIDC provider (Dex in Docker), with group claims; PostgreSQL (RDS, managed and rotated secret) in the ECS template so state outlives a task; Approve and Deny buttons in Telegram and Slack in place of a plain link.
 
-Since v0.6: the database connection verifies the server certificate (`sslmode=verify-full` against the RDS CA bundle baked into the image), with a start-up warning for weaker settings.
+Since v0.6: the database connection verifies the server certificate (`sslmode=verify-full` against the RDS CA bundle baked into the image), with a start-up warning for weaker settings; approver MFA (`require_amr`, `require_acr`, `max_auth_age`) and sign-out that ends the session on every instance, proven live against Keycloak with TOTP.
 
-Next, in order: an MFA (`acr`) requirement and sign-out for approvers; a live run of the RDS stack in AWS.
+Next: a live run of the RDS stack in AWS.
 
 MIT licensed.
